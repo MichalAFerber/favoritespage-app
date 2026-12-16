@@ -140,7 +140,7 @@ Owner-side user management is `favorites/issue-token.sh`, run from the `favorite
 
 ## Credits
 
-Favicon: [Favorites](https://img.icons8.com/stickers/100/favorites.png) icon by [Icons8](https://icons8.com).
+Icons: the Favorites brand mark, an original drawing. `favicon.svg` and the icons rendered from it are copied unchanged from the favoritespage.us repo (`TGWAB/favoritespage`), which renders them with `scripts/brand-assets.mjs`.
 
 ## License
 
