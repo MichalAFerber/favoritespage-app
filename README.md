@@ -140,7 +140,7 @@ Owner-side user management is `favorites/issue-token.sh`, run from the `favorite
 
 ## Credits
 
-Icons: the Favorites brand mark, an original drawing. `favicon.svg` and the icons rendered from it are copied unchanged from the favoritespage.us repo (`TGWAB/favoritespage`), which renders them with `scripts/brand-assets.mjs`.
+Icons: the Favorites brand mark, an original drawing. `favicon.svg` and the icons rendered from it are copied unchanged from the favoritespage.us repo (`TGWAB/favoritespage`), which renders them with `scripts/brand-assets.mjs`. The MIT license covers the code, not the Favorites name or brand mark, which remain TechGuyWithABeard's.
 
 ## License
 
