@@ -30,6 +30,8 @@ jobs:
             bash -n "$f" || { echo "::error file=$f::syntax error"; fail=1; }
           done
           exit $fail
+      - name: Analytics privacy
+        run: node --test test/analytics.test.mjs
       - name: Build check (no deploy)
         # The Worker lives under favorites/, not the repo root.
         working-directory: favorites

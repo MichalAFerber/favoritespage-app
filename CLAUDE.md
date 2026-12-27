@@ -161,7 +161,10 @@ users is fine; watch this before inviting more.
   for privacy-friendly, cookieless analytics, but only when
   `location.hostname` is `app.favoritespage.us`, so self-hosted copies send
   it nothing. Do not remove it as "a CDN dependency"; it is intentional.
-  There is no Google Analytics.
+  There is no Google Analytics. It is the manual version on purpose: every
+  tile is one person's own favorite, so no address, `?p=` page name, or
+  referrer may reach Plausible. Never load an `outbound-links` or
+  `file-downloads` version. `test/analytics.test.mjs` checks this in CI.
 - All state mutations go through `persist()` — never call the cache or sync
   layer directly from a handler.
 - Tile icons come from the Worker's same-origin `/icon?host=` proxy
@@ -212,8 +215,8 @@ users is fine; watch this before inviting more.
   folder glyph on the avatar color, and clicking one copies the URL with an
   explanatory toast — browsers refuse file:// navigation from https, so the
   copy IS the feature (the href stays real for right-click and local-links
-  extensions). The click handler calls `stopPropagation()` so the Plausible
-  outbound-links listener never sees local paths — keep it that way.
+  extensions). The click handler calls `stopPropagation()` so no
+  document-level click listener ever sees local paths — keep it that way.
 - Tile labels clamp at two lines (`-webkit-line-clamp: 2` +
   `overflow-wrap: anywhere`), full name in the label's `title`.
 - Long-press = edit/delete. Pointer Events, 500 ms threshold, 10 px move
