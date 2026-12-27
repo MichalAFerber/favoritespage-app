@@ -499,14 +499,19 @@ if (currentPage) document.title = "Favorites — " + titleCase(currentPage);
 /* ---------- persistence: every mutation funnels through persist() ---------- */
 
 function persist() {
-  // Always newer than the document it changes, even if this clock is behind.
-  state.updatedAt = Math.max(Date.now(), state.updatedAt + 1);
+  state.updatedAt = later(state);
   if (syncConfig) state.seen[syncConfig.me] = state.updatedAt;
   saveLocal();
   render();
   applySettings();
   schedulePush();
 }
+
+// A time for the next write: later than any the document holds, whatever this
+// clock says, because a browser's time in doc.seen must never go down. The
+// fraction keeps a browser and a copy of it from picking the same time.
+const later = (doc) =>
+  Math.max(Date.now(), ...[doc.updatedAt, ...Object.values(doc.seen)].map((at) => at + 1)) + Math.random();
 
 let saveFailed = false; // `state` holds something this browser's storage does not
 
@@ -532,7 +537,9 @@ function store(key, value) {
 
    KV serves copies a minute old, so a device can write over a document it has
    never seen. doc.seen tells: it maps each browser (syncConfig.me, random) to
-   the updatedAt of the last write by it that this document includes. */
+   the updatedAt of the last write by it that this document includes.
+   syncConfig.sent is this browser's own last write, so a later one under its
+   name came from a copy of it. syncConfig.at is when base last changed. */
 
 const PREV_MS = 120000; // longer than a KV cache serves an old copy
 
@@ -555,12 +562,27 @@ function setBase(doc) {
     syncConfig.prev = base;
     syncConfig.since = Date.now();
   }
+  syncConfig.at = Date.now();
   syncConfig.base = doc && JSON.parse(JSON.stringify(doc)); // a copy: edits change `state` in place
   saveSyncConfig();
 }
 
 // Does document `a` include every write that `b` does?
 const covers = (a, b) => Object.entries(b.seen).every(([who, at]) => a.seen[who] >= at);
+
+// Another browser writes under our name: one was copied from the other, or this
+// one came back from a backup. Take a new name for all we hold, since a write of
+// ours may have been replaced under the old one.
+function rename() {
+  const { token, me: old, base, sent } = syncConfig;
+  const me = newShortcutId();
+  syncConfig = { token, me, base };
+  if (sent) state.seen[old] = sent;
+  else delete state.seen[old];
+  for (const doc of [state, base]) if (doc) doc.seen[me] = doc.updatedAt;
+  saveSyncConfig(); // first: another open tab answers a new state at once
+  saveLocal();
+}
 
 function schedulePush() {
   if (!syncConfig) return;
@@ -615,12 +637,15 @@ async function sync(edited) {
       setTimeout(pull, 500);
       return;
     }
+    if (remote && remote.seen[syncConfig.me] > (syncConfig.sent || 0)) rename();
     if (remote) takeRemote(remote);
     else if (syncConfig.base) setBase(null); // the server lost its copy: send this one
     if (unsent()) {
       writing = true;
-      state.seen[syncConfig.me] = state.updatedAt;
+      if (state.updatedAt < Math.max(...Object.values(state.seen))) state.updatedAt = later(state);
+      state.seen[syncConfig.me] = syncConfig.sent = state.updatedAt;
       saveLocal();
+      saveSyncConfig();
       const body = JSON.stringify(state);
       await callState(token, { method: "PUT", body });
       if (syncConfig && syncConfig.token === token) {
@@ -646,8 +671,11 @@ async function sync(edited) {
 function takeRemote(remote) {
   const base = syncConfig.base;
   if (base && covers(state, remote)) { // nothing new: an old copy, or what we sent
-    if (covers(remote, state) && remote.updatedAt !== base.updatedAt) setBase(remote);
-    return;
+    const same = remote.updatedAt === base.updatedAt;
+    const whole = covers(remote, state);
+    if (whole && !same) setBase(remote);
+    // No cache is this old: the server itself went back, so put back what it lacks.
+    if (whole || same || Math.abs(Date.now() - syncConfig.at) < PREV_MS) return;
   }
   const { from, sure } = startOf(state, remote);
   const next = merge(from, state, remote);
@@ -724,7 +752,7 @@ function merge(base, mine, theirs) {
   const merged = { ...theirs, shortcuts, settings, seen };
   // Nothing of ours to add: it is the server's document, so there is no write.
   if (differ([merged.shortcuts, merged.settings], [theirs.shortcuts, theirs.settings])) {
-    merged.updatedAt = Math.max(Date.now(), mine.updatedAt + 1, theirs.updatedAt + 1);
+    merged.updatedAt = later({ updatedAt: Math.max(mine.updatedAt, theirs.updatedAt), seen });
   }
   return merged;
 }
@@ -1277,7 +1305,8 @@ function parseImport(text) {
 }
 
 $("exportBtn").addEventListener("click", () => {
-  const blob = new Blob([JSON.stringify(state, null, 2)], { type: "application/json" });
+  const { shortcuts, settings } = state; // the rest is only for sync
+  const blob = new Blob([JSON.stringify({ shortcuts, settings }, null, 2)], { type: "application/json" });
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
   a.download = "favorites-export-" + new Date().toISOString().slice(0, 10) + ".json";

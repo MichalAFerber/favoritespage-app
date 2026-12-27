@@ -76,8 +76,8 @@ State document shape (per user):
 {
   "shortcuts": [{ "id": "sc_...", "name": "GitHub", "url": "https://github.com", "iconUrl": "https://…/icon.png", "page": "homelab" }],
   "settings": { "theme": "dark", "wallpaperUrl": "", "wallpaperUrlMobile": "", "bgColor": "", "searchUrl": "", "pageSort": { "homelab": "manual" } },
-  "updatedAt": 1751600000000,
-  "seen": { "k3f9x2ab": 1751600000000 }
+  "updatedAt": 1751600000000.42,
+  "seen": { "k3f9x2ab": 1751600000000.42 }
 }
 ```
 
@@ -107,7 +107,11 @@ minute can each write without having seen the other. The later write replaces
 the earlier one on the server, and that is not limited to one edit: if a new
 device writes before it can see another's list, it is that whole list. The
 device whose write was replaced still has everything, and puts it back the
-next time its page is opened or looked at. Until then the server and the other
+next time its page is opened or looked at. So does a device that only read the
+lost favorite, also when the server itself went back to an older document (an
+old open tab, or a restored backup). When the server's copy has nothing new to
+that device, it waits until two minutes after its own last sync: sooner, that
+copy may only be an old one from a cache. Until then the server and the other
 devices are missing it, and if that browser's data is cleared first, it is gone.
 Only a store that is not eventually consistent (a Durable Object) removes that.
 
@@ -117,15 +121,29 @@ document includes. If the server's `seen` lacks a write this device knows of,
 that write was replaced, so the page merges instead of taking the server's
 copy. Never compare `updatedAt` across devices for this: clocks differ. A page
 from before 2026-12 hands `seen` on without adding its own write, which
-`received()` notes under `"-"`. Do not go further: no CRDTs, no per-item
+`received()` notes under `"-"`.
+
+Two things would break `seen`, so the page guards them:
+
+- Two browsers with one label: a copied profile, or a browser restored from a
+  backup. Each keeps the time of its own last write (`sent`), and when the
+  server shows a later one under its label, `rename()` gives it a new label.
+  Labels are never removed; each adds about 40 bytes.
+- A label's time going down, after a clock is set back. `later()` times a write
+  after everything the document holds. The random fraction keeps two browsers
+  that still share a label from choosing the same time.
+
+Do not go further: no CRDTs, no per-item
 versioning, and no change to the other fields, because older open pages still
 read and write them. `test/sync.test.mjs` checks all of this in CI.
 
 The client keeps the server's last seen document beside the token
-(`favorites:sync` = `{ token, base, prev, since, me }`), so it writes only when
+(`favorites:sync` = `{ token, me, sent, base, at, prev, since }`), so it writes only when
 something changed and ignores an old copy from a KV cache. `me` is this
-browser's label in `seen`; `prev` is an earlier `base`, set at `since`, for
-merging with a write that crossed one of ours.
+browser's label in `seen`, and `sent` the time of its last write; `at` is when
+`base` last changed; `prev` is an earlier `base`, set at `since`, for merging
+with a write that crossed one of ours. An exported file has only `shortcuts` and
+`settings`.
 
 The sync token lives only in device-local storage on the client and is
 intentionally excluded from the synced document. Keep that separation. The

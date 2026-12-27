@@ -88,9 +88,10 @@ function open(srv, disk = { data: new Map(), tabs: [] }, { place = "", skew = 0 
     for (const other of disk.tabs) if (other !== tab) for (const fn of other.on.storage || []) fn({ key });
   };
   const page = vm.createContext({
-    document, URL, URLSearchParams, Blob, console, TextEncoder,
+    document, URLSearchParams, Blob, console, TextEncoder,
+    URL: class extends URL { static createObjectURL(file) { tab.saved = file; } static revokeObjectURL() {} },
     AbortSignal: { timeout: (ms) => { const c = new AbortController(); tab.giveUp = () => c.abort(); tab.limit = ms; return c.signal; } },
-    __now: () => srv.now() + skew,
+    __now: () => srv.now() + (tab.skew ?? skew),
     location: { origin: ORIGIN, search: "", pathname: "/", reload() {} },
     localStorage: {
       getItem: (k) => disk.data.get(k) ?? null,
@@ -831,10 +832,215 @@ test("a deletion that crossed several of this device's writes still holds", asyn
   assert.deepEqual(srv.names().sort(), ["Mail", "l1", "l2", "l3"]);
 });
 
+// A second browser holding all that this one stored: a copied profile, or a backup.
+const copyOf = (srv, device, data = device.disk.data, options = LAPTOP) => open(srv, { data: new Map(data), tabs: [] }, options);
+
+test("a copied browser does not overwrite what the first one added", async () => {
+  const srv = server();
+  srv.doc = doc(["Mail", "Bank"], 1000);
+  const first = await synced(srv, LAPTOP);
+  await first.add("Old");
+  await first.run();
+  const copy = copyOf(srv, first);
+  await copy.run();
+  wait(srv, 5 * MIN);
+  await first.add("New");
+  await first.run();
+  wait(srv, 5 * MIN);
+  await copy.add("Copy");
+  await copy.run();
+  assert.deepEqual(srv.names().sort(), ["Bank", "Copy", "Mail", "New", "Old"]);
+  // Each now has its own name, so later edits and deletions work as usual.
+  for (const d of [first, copy, first]) { wait(srv, 2 * MIN); await d.look(); }
+  await first.remove("Copy");
+  await first.run();
+  wait(srv, 2 * MIN);
+  await copy.look();
+  assert.deepEqual(copy.names().sort(), ["Bank", "Mail", "New", "Old"]);
+  assert.equal(Object.keys(srv.doc.seen).length, 3); // the seeded server's "-", and one each
+});
+
+// Both clocks are behind, so each write is timed from the document it follows.
+for (const merging of [false, true]) {
+  test(`a browser and its copy that write seconds apart keep both favorites${merging ? ", merging too" : ""}`, async () => {
+    const srv = server();
+    srv.doc = doc(["Mail"], srv.now());
+    const behind = -1440 * MIN;
+    const first = await synced(srv, { place: "A", skew: behind });
+    const other = await synced(srv, { place: "A" });
+    await first.add("Old");
+    await first.run();
+    const copy = copyOf(srv, first, undefined, { place: "B", skew: behind });
+    await copy.run();
+    wait(srv, 5 * MIN);
+    first.tab.down = copy.tab.down = true;
+    await first.add("First");
+    await first.run();
+    await copy.add("Copy");
+    await copy.run();
+    first.tab.down = copy.tab.down = false;
+    await other.look();
+    if (merging) { await other.add("Other"); await other.run(); }
+    await copy.look();
+    await first.look(); // A's cache is from before the copy's write
+    for (let round = 0; round < 2; round++) for (const d of [first, copy, other]) { wait(srv, 3 * MIN); await d.look(); }
+    assert.deepEqual(srv.names().sort(), ["Copy", "First", "Mail", "Old", ...(merging ? ["Other"] : [])]);
+  });
+}
+
+test("a second open tab does not undo the new name of a copied browser", async () => {
+  const srv = server();
+  srv.doc = doc(["Mail"], 1000);
+  const first = await synced(srv, LAPTOP);
+  await first.add("Old");
+  await first.run();
+  const tab = open(srv, first.disk, LAPTOP);
+  await tab.run();
+  const phone = await synced(srv, PHONE);
+  const copy = copyOf(srv, first);
+  await copy.run();
+  wait(srv, 5 * MIN);
+  // The phone's old cached copy replaces a write by the first browser.
+  await phone.look();
+  await first.add("Lost");
+  await first.run();
+  await phone.add("Phone");
+  await phone.run();
+  wait(srv, 5 * MIN);
+  await copy.add("Copy");
+  await copy.run();
+  first.tab.down = tab.tab.down = true;
+  wait(srv, 5 * MIN);
+  await tab.add("Offline"); // later than all the copy wrote, and not sent
+  await tab.run();
+  first.tab.down = tab.tab.down = false;
+  await first.look();
+  for (const d of [tab, copy, phone, first]) { wait(srv, 3 * MIN); await d.look(); }
+  assert.deepEqual(srv.names().sort(), ["Copy", "Lost", "Mail", "Offline", "Old", "Phone"]);
+});
+
+test("an old cached copy is not taken for a server that went back", async () => {
+  const srv = server();
+  srv.doc = doc(["Mail", "Bank"], 1000);
+  const laptop = await synced(srv, LAPTOP);
+  srv.stale = srv.doc;
+  await laptop.add("New");
+  await laptop.run();
+  const puts = srv.puts;
+  wait(srv, MIN);
+  await laptop.look();
+  assert.equal(srv.puts, puts);
+});
+
+test("a write is never timed before an earlier one by the same browser", async () => {
+  const srv = server();
+  srv.doc = doc(["Mail"], 1000);
+  const laptop = await synced(srv, { ...LAPTOP, skew: -1440 * MIN });
+  await laptop.add("Old");
+  await laptop.run();
+  const ahead = srv.now() + 1440 * MIN;
+  const state = laptop.state();
+  const sync = JSON.parse(laptop.disk.data.get("favorites:sync"));
+  state.seen[sync.me] = sync.sent = ahead;
+  state.shortcuts.push(doc(["New"], 1).shortcuts[0]);
+  state.updatedAt += 1;
+  laptop.disk.data.set("favorites:state", JSON.stringify(state));
+  laptop.disk.data.set("favorites:sync", JSON.stringify(sync));
+  await laptop.reopen().run();
+  assert.ok(srv.names().includes("New"));
+  assert.ok(srv.doc.seen[sync.me] > ahead);
+});
+
+test("a browser restored from a backup keeps what it synced since, and its own offline edits", async () => {
+  const srv = server();
+  srv.doc = doc(["Mail", "Bank"], 1000);
+  const laptop = await synced(srv, LAPTOP);
+  await laptop.add("Before");
+  await laptop.run();
+  const backup = new Map(laptop.disk.data);
+  wait(srv, 9 * MIN);
+  for (const name of ["Since1", "Since2"]) { await laptop.add(name); await laptop.run(); wait(srv, 5 * MIN); }
+  srv.down = true;
+  const restored = copyOf(srv, laptop, backup);
+  await restored.run();
+  await restored.add("After");
+  await restored.remove("Bank");
+  await restored.run();
+  srv.down = false;
+  wait(srv, 5 * MIN);
+  await restored.look();
+  assert.deepEqual(srv.names().sort(), ["After", "Before", "Mail", "Since1", "Since2"]);
+  assert.deepEqual(restored.names().sort(), srv.names().sort());
+});
+
+test("a clock set back does not hide this browser's next favorite", async () => {
+  const srv = server();
+  srv.doc = doc(["Mail", "Bank"], 1000);
+  const [phone, tablet] = [await synced(srv, PHONE), await synced(srv, LAPTOP)];
+  for (const [i, d] of [phone, tablet].entries()) { await d.add("w" + i); await d.run(); wait(srv, 2 * MIN); }
+  const laptop = await synced(srv, { ...LAPTOP, skew: 1440 * MIN });
+  for (const d of [phone, tablet, laptop]) await d.look();
+  await laptop.remove("Bank"); // both delete it, so the crossed edit has nothing to add
+  await laptop.run();
+  await tablet.look();
+  wait(srv, 5000);
+  await phone.remove("Bank");
+  await phone.run();
+  wait(srv, 5 * MIN);
+  for (const d of [laptop, tablet, phone]) await d.look();
+  laptop.tab.skew = 0;
+  await laptop.add("Next");
+  await laptop.run();
+  wait(srv, 5 * MIN);
+  await tablet.look();
+  await tablet.add("Tablet");
+  await tablet.run();
+  for (const d of [laptop, phone, tablet]) { wait(srv, 2 * MIN); await d.look(); }
+  assert.deepEqual(srv.names().sort(), ["Mail", "Next", "Tablet", "w0", "w1"]);
+});
+
+test("a server that went back to an older document gets the missing favorite from a device that looks", async () => {
+  const srv = server();
+  srv.doc = doc(["Mail", "Bank"], 1000);
+  const laptop = await synced(srv, LAPTOP);
+  const phone = await synced(srv, PHONE);
+  for (const d of [laptop, phone]) { await d.add(d === laptop ? "L" : "P"); await d.run(); wait(srv, 5 * MIN); }
+  await laptop.look();
+  const older = srv.doc;
+  await laptop.add("Recent");
+  await laptop.run();
+  wait(srv, 5 * MIN);
+  await phone.look();
+  wait(srv, 3 * MIN); // past the time a cache could be what is old
+  // Something in the older document that these devices never saw is kept too.
+  srv.doc = { ...older, shortcuts: [...older.shortcuts, ...doc(["Unseen"], 1).shortcuts] };
+  await phone.look();
+  assert.deepEqual(srv.names().sort(), ["Bank", "L", "Mail", "P", "Recent", "Unseen"]);
+  assert.deepEqual(phone.names().sort(), srv.names().sort());
+  const puts = srv.puts;
+  for (const d of [phone, laptop, phone]) { wait(srv, 5 * MIN); await d.look(); }
+  assert.equal(srv.puts, puts); // once is enough
+});
+
+test("an exported file holds the favorites and settings, and imports again", async () => {
+  const srv = server();
+  const laptop = await synced(srv, LAPTOP);
+  await laptop.add("Mail");
+  await laptop.run();
+  await laptop.$("exportBtn").fire("click");
+  const file = JSON.parse(await laptop.tab.saved.text());
+  assert.deepEqual(Object.keys(file), ["shortcuts", "settings"]);
+  const other = open(srv);
+  await other.imports(JSON.stringify(file));
+  assert.deepEqual(other.names(), ["Mail"]);
+});
+
 // Three devices, two Cloudflare locations, wrong clocks, and edits seconds apart.
 // Whatever the order, nothing that nobody deleted may be missing at the end.
-for (let seed = 1; seed <= 40; seed++) {
-  test(`random run ${seed}: no favorite is lost`, async (t) => {
+// In some runs the first device's browser is copied, or breaks and comes back from a
+// backup, offline and edited before it can read.
+for (const [twist, runs] of [["", 40], [" with a copied browser", 20], [" with a restored browser", 20]]) for (let seed = 1; seed <= runs; seed++) {
+  test(`random run ${seed}${twist}: no favorite is lost`, async (t) => {
     let n = seed * 7919;
     const rnd = () => (n = (n * 1103515245 + 12345) % 2147483648) / 2147483648;
     const pick = (list) => list[Math.floor(rnd() * list.length)];
@@ -851,8 +1057,26 @@ for (let seed = 1; seed <= 40; seed++) {
       devices.push(d);
       wait(srv, rnd() * 30000);
     }
+    let backup;
     for (let step = 0; step < 60; step++) {
-      const i = Math.floor(rnd() * 3);
+      if (twist && step === 12) backup = new Map(devices[0].disk.data);
+      if (twist && step === 30) {
+        wait(srv, 2 * MIN); // copying a browser takes longer than a KV cache lasts
+        if (twist.includes("copied")) devices.push(copyOf(srv, devices[0]));
+        else {
+          devices[0].close();
+          const left = [srv.doc, devices[1].state(), devices[2].state()].flatMap((x) => x.shortcuts).map((x) => x.id);
+          for (const id of kept) if (!left.includes(id)) kept.delete(id); // was only in the broken browser
+          srv.down = true;
+          devices[0] = copyOf(srv, devices[0], backup);
+          await devices[0].add("offline");
+          kept.add(devices[0].state().shortcuts.at(-1).id);
+          await devices[0].run();
+          srv.down = false;
+        }
+        log.push(twist);
+      }
+      const i = Math.floor(rnd() * devices.length);
       let d = devices[i];
       const list = d.state().shortcuts;
       const act = rnd();
