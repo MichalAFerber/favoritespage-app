@@ -457,11 +457,16 @@ function tidy(doc) {
   return doc;
 }
 
+// This browser's name in doc.seen: random only, so it says nothing about anyone.
+function newLabel() {
+  return Math.random().toString(36).slice(2, 10);
+}
+
 function loadSyncConfig() {
   try {
     // Older configs also stored an endpoint — only the token matters now.
     const cfg = JSON.parse(localStorage.getItem(LS_SYNC) || "null");
-    return cfg && cfg.token ? { me: Math.random().toString(36).slice(2, 10), ...cfg } : null;
+    return cfg && cfg.token ? { me: newLabel(), ...cfg } : null;
   } catch {
     return null;
   }
@@ -575,7 +580,7 @@ const covers = (a, b) => Object.entries(b.seen).every(([who, at]) => a.seen[who]
 // ours may have been replaced under the old one.
 function rename() {
   const { token, me: old, base, sent } = syncConfig;
-  const me = newShortcutId();
+  const me = newLabel();
   syncConfig = { token, me, base };
   if (sent) state.seen[old] = sent;
   else delete state.seen[old];
@@ -1191,8 +1196,8 @@ $("settingsSave").addEventListener("click", () => {
   if (newKey) {
     // base null: read the server's document before this device may write one.
     // prev: a new key for the same favorites must not bring back deleted ones.
-    const { me = newShortcutId(), base, prev } = syncConfig || {};
-    syncConfig = token ? { token, me, base: null, prev: base || prev } : null;
+    const { me = newLabel(), sent, base, prev } = syncConfig || {};
+    syncConfig = token ? { token, me, sent, base: null, prev: base || prev } : null;
     saveSyncConfig();
     setSyncStatus("");
   }

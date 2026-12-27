@@ -1035,6 +1035,45 @@ test("an exported file holds the favorites and settings, and imports again", asy
   assert.deepEqual(other.names(), ["Mail"]);
 });
 
+for (const typo of [false, true]) {
+  test(`a tile deleted elsewhere stays deleted after ${typo ? "a mistyped key is put right" : "a new key for the same favorites"}`, async () => {
+    const srv = server();
+    srv.doc = doc(["Mail", "Bank"], 1000);
+    srv.kv.set("token:" + createHash("sha256").update("KEY2").digest("hex"), "u1");
+    const laptop = await synced(srv, LAPTOP);
+    const phone = await synced(srv, PHONE);
+    await laptop.add("Gone"); // so the laptop has written under its own label
+    await laptop.run();
+    wait(srv, 5 * MIN);
+    await phone.look();
+    await phone.remove("Gone");
+    await phone.run();
+    wait(srv, 5 * MIN);
+    for (const setToken of typo ? ["WRONG", KEY] : ["KEY2"]) { await laptop.save({ setToken }); await laptop.run(); }
+    assert.deepEqual(srv.names().sort(), ["Bank", "Mail"]);
+    assert.deepEqual(laptop.names().sort(), ["Bank", "Mail"]);
+    assert.equal(Object.keys(srv.doc.seen).length, 3); // "-", and one label for each device
+  });
+}
+
+test("a browser's label is random and holds no time", async () => {
+  const srv = server();
+  srv.doc = doc(["Mail"], 1000);
+  const laptop = await synced(srv, LAPTOP);
+  await laptop.add("Old");
+  await laptop.run();
+  const copy = copyOf(srv, laptop);
+  await copy.run();
+  for (const [d, name] of [[laptop, "A"], [copy, "B"]]) { wait(srv, 5 * MIN); await d.add(name); await d.run(); }
+  const labels = Object.keys(srv.doc.seen).filter((who) => who !== "-");
+  assert.equal(labels.length, 2);
+  const time = Date.now().toString(36).slice(0, 4); // the same for weeks
+  for (const label of labels) {
+    assert.match(label, /^[a-z0-9]{6,8}$/);
+    assert.ok(!label.includes(time));
+  }
+});
+
 // Three devices, two Cloudflare locations, wrong clocks, and edits seconds apart.
 // Whatever the order, nothing that nobody deleted may be missing at the end.
 // In some runs the first device's browser is copied, or breaks and comes back from a
