@@ -597,12 +597,9 @@ function takeRemote(remote) {
   const base = syncConfig.base;
   // Unchanged since this device last saw it, or an old copy from a KV cache.
   if (base && remote.updatedAt <= base.updatedAt) return;
-  let next = remote;
-  // Both sides may hold favorites the other has never seen: keep both.
+  // Without a base, both sides may hold favorites the other has never seen.
   const joining = !base && state.updatedAt > 0 && (base === null || state.updatedAt > remote.updatedAt);
-  if (joining || (base && unsent() && state.updatedAt > remote.updatedAt)) {
-    next = joining ? merge(defaultState(), state, remote) : state;
-  }
+  const next = joining || (base && unsent()) ? merge(base || defaultState(), state, remote) : remote;
   if (joining) {
     const added = next.shortcuts.length - remote.shortcuts.length;
     if (added > 0 && remote.shortcuts.length > 0) {
@@ -1333,8 +1330,25 @@ if (focusSearchOnLoad && !document.querySelector("dialog[open]") && document.act
   searchBox.focus({ preventScroll: true });
 }
 
+// Another tab of this browser saved something. Its edits are in this storage,
+// so take them before this tab writes the whole document again.
+function readStorage() {
+  if (document.querySelector(".tile.lifted")) { // never redraw the grid mid-drag
+    setTimeout(readStorage, 500);
+    return;
+  }
+  state = loadState();
+  syncConfig = loadSyncConfig();
+  render();
+  applySettings();
+}
+
+window.addEventListener("storage", readStorage);
+
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible") pull();
+  if (document.visibilityState !== "visible") return;
+  readStorage(); // a frozen tab gets no storage events
+  pull();
 });
 </script>
 </body>

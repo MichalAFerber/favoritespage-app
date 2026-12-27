@@ -89,13 +89,17 @@ that shortcut. `page` is optional — it assigns the shortcut to a named page
 (lowercase-normalized) shown via `?p=<page>` in the UI; absent means the
 main page.
 
-Conflict model is last-write-wins on `updatedAt`, whole document, per user,
-with one exception: a device that gets a key adds its own shortcuts to what
-the server holds, and never writes before it has read with that key. Until
-2026-12 a new device could replace every synced favorite with its own empty
-list. Users never share a document, so do not introduce CRDTs or per-item
-versioning; the document shape above stays as it is, because older open pages
-still read and write it. `test/sync.test.mjs` checks this in CI.
+Conflict model: every write is preceded by a read, and `merge()` combines the
+two when both changed. For each shortcut and each setting, the side that
+changed it since the last sync wins; if both did, the newer `updatedAt` does.
+A device that gets a key adds its own shortcuts to what the server holds, and
+never writes before it has read with that key. Until 2026-12 this was
+last-write-wins on the whole document, and a new device could replace every
+synced favorite with its own empty list. Do not go further: no CRDTs, no
+per-item versioning, and no change to the document shape above, because older
+open pages still read and write it. KV can serve a copy up to a minute old, so
+two devices edited in the same minute can still lose one edit.
+`test/sync.test.mjs` checks this in CI.
 
 The client keeps the server's last seen document beside the token
 (`favorites:sync` = `{ token, base }`), so it writes only when something

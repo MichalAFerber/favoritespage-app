@@ -93,6 +93,7 @@ function open(srv, disk = { data: new Map(), tabs: [] }) {
       try { return await worker.fetch(new Request(url, init), srv.env, null); } finally { calls--; }
     },
   });
+  page.window = page;
   disk.tabs.push(tab);
   vm.runInContext(script, page);
   const device = {
@@ -128,6 +129,11 @@ function open(srv, disk = { data: new Map(), tabs: [] }) {
       vm.runInContext(`openEditDialog(state.shortcuts.find((s) => s.id === ${JSON.stringify(sc.id)}))`, page);
       $("editName").value = to;
       await $("editForm").fire("submit");
+    },
+    reorder: (names) => {
+      const ids = names.map((n) => device.state().shortcuts.find((s) => s.name === n).id);
+      $("grid").children = ids.map((id) => ({ dataset: { id } }));
+      vm.runInContext("commitGridOrder()", page);
     },
     save: async (fields) => {
       await $("settingsBtn").fire("click");
@@ -294,4 +300,119 @@ test("the first edit after a read is sent, in place or not", async () => {
   await d.remove("Mail");
   await d.run();
   assert.deepEqual(srv.names(), ["My bank"]);
+});
+
+test("two tabs without a key keep each other's edits", async () => {
+  const srv = server();
+  const a = open(srv);
+  const b = open(srv, a.disk);
+  await a.add("From tab one");
+  assert.deepEqual(b.shown(), ["From tab one"]);
+  await b.add("From tab two");
+  await a.remove("From tab one");
+  assert.deepEqual(a.names(), ["From tab two"]);
+  assert.deepEqual(b.shown(), ["From tab two"]);
+});
+
+test("a tab that missed the news while frozen catches up when it is shown", async () => {
+  const srv = server();
+  const a = open(srv);
+  const b = open(srv, a.disk);
+  a.disk.tabs.pop();
+  await a.add("Meanwhile");
+  assert.deepEqual(b.shown(), []);
+  await b.look();
+  await b.add("Later");
+  assert.deepEqual(b.names(), ["Meanwhile", "Later"]);
+});
+
+test("a key entered in one tab reaches the other, and both write one document", async () => {
+  const srv = server();
+  srv.doc = doc(["Mail"], 1000);
+  const a = open(srv);
+  const b = open(srv, a.disk);
+  await a.save({ setToken: KEY });
+  await a.run();
+  await b.add("Two");
+  await b.run();
+  await a.add("Three");
+  await a.run();
+  assert.deepEqual(srv.names(), ["Mail", "Two", "Three"]);
+  assert.equal(srv.puts, 2);
+});
+
+test("two devices left open keep each other's adds, edits, deletes, and settings", async () => {
+  const srv = server();
+  srv.doc = doc(["Mail", "Bank", "News"], 1000);
+  const laptop = await synced(srv);
+  const phone = await synced(srv);
+  await phone.add("Phone");
+  await phone.remove("News");
+  await phone.save({ setTheme: "light" });
+  await phone.run();
+  await laptop.rename("Bank", "My bank");
+  await laptop.add("Laptop");
+  await laptop.save({ setBgColor: "#abcdef" });
+  await laptop.run();
+  assert.deepEqual(srv.names(), ["Mail", "My bank", "Phone", "Laptop"]);
+  assert.deepEqual([srv.doc.settings.theme, srv.doc.settings.bgColor], ["light", "#abcdef"]);
+  assert.deepEqual(laptop.names(), srv.names());
+  assert.equal(laptop.toast(), "", "an ordinary sync says nothing");
+  await phone.look();
+  assert.deepEqual(phone.names(), srv.names());
+});
+
+test("an edit made offline survives newer edits from another device", async () => {
+  const srv = server();
+  srv.doc = doc(["Mail"], 1000);
+  const laptop = await synced(srv);
+  const phone = await synced(srv);
+  srv.down = true;
+  await laptop.add("On the plane");
+  await laptop.run();
+  srv.down = false;
+  await phone.add("Phone");
+  await phone.run();
+  const later = laptop.reopen();
+  await later.run();
+  assert.deepEqual(srv.names(), ["Mail", "Phone", "On the plane"]);
+});
+
+test("a shortcut edited here outlives its deletion elsewhere", async () => {
+  const srv = server();
+  srv.doc = doc(["Mail", "Bank"], 1000);
+  const laptop = await synced(srv);
+  const phone = await synced(srv);
+  await phone.remove("Bank");
+  await phone.run();
+  await laptop.rename("Bank", "My bank");
+  await laptop.run();
+  assert.deepEqual(srv.names().sort(), ["Mail", "My bank"]);
+});
+
+test("a rearranged page keeps its order and the other side's addition", async () => {
+  const srv = server();
+  srv.doc = doc(["A", "B", "C"], 1000);
+  const laptop = await synced(srv);
+  const phone = await synced(srv);
+  await phone.add("D");
+  await phone.run();
+  laptop.reorder(["C", "A", "B"]);
+  await laptop.run();
+  assert.deepEqual(srv.names(), ["C", "A", "B", "D"]);
+});
+
+test("shortcuts without an id, or with the same one, are all kept", async () => {
+  const srv = server();
+  const odd = doc(["A", "B", "C"], 1000);
+  delete odd.shortcuts[0].id;
+  odd.shortcuts[2].id = odd.shortcuts[1].id;
+  srv.doc = odd;
+  const laptop = await synced(srv);
+  const phone = await synced(srv);
+  await phone.add("D");
+  await phone.run();
+  await laptop.add("E");
+  await laptop.run();
+  assert.deepEqual(srv.names(), ["A", "B", "C", "D", "E"]);
 });
