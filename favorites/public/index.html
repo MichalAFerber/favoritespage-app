@@ -1155,6 +1155,10 @@ $("sortBtn").addEventListener("click", () => {
 const newShortcutId = () =>
   "sc_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 
+// What an import may bring in. A javascript: address would run on this page
+// when its tile is clicked, and could read the license key.
+const WEB_OR_FILE = /^(https?|file):\/\//i;
+
 // Netscape bookmarks HTML → [{name, url, page}] with folders as pages.
 // Pure string tokenizing — nothing from the file ever touches the DOM here.
 function parseBookmarksHtml(text) {
@@ -1171,7 +1175,7 @@ function parseBookmarksHtml(text) {
     if (full.toUpperCase().startsWith("<H3")) {
       stack.push(normalizePage(decode(h3)));
     } else if (href !== undefined) {
-      if (!/^(https?|file):\/\//i.test(href)) continue;
+      if (!WEB_OR_FILE.test(href)) continue;
       const folders = stack.filter((f) => f && !ROOTS.has(f));
       out.push({
         name: decode(aText).trim() || decode(href),
@@ -1227,6 +1231,9 @@ $("importFile").addEventListener("change", async () => {
     toast("Import failed: " + err.message);
     return;
   }
+  const found = incoming.length;
+  incoming = incoming.filter((b) => WEB_OR_FILE.test(b.url));
+  const skipped = found - incoming.length;
   // Merge, never replace: same URL on the same page = already there.
   const key = (sc) => String(sc.url || "").trim().toLowerCase().replace(/\/+$/, "") + "|" + pageOf(sc);
   const seen = new Set(state.shortcuts.map(key));
@@ -1248,8 +1255,11 @@ $("importFile").addEventListener("change", async () => {
   }
   if (added > 0) persist();
   else render();
+  const notes = [];
+  if (incoming.length > added) notes.push((incoming.length - added) + " already present");
+  if (skipped > 0) notes.push(skipped + " skipped: not a web or file address");
   toast("Imported " + added + " shortcut" + (added === 1 ? "" : "s") +
-    (incoming.length - added > 0 ? " (" + (incoming.length - added) + " already present)" : ""));
+    (notes.length ? " (" + notes.join(", ") + ")" : ""));
   $("settingsDialog").close();
 });
 

@@ -220,7 +220,8 @@ users is fine; watch this before inviting more.
   capture cannot be used.
 - Settings → Data: Export downloads the state JSON; Import merges (never
   replaces) a favorites JSON or a Netscape bookmarks HTML (folders become
-  pages; http(s) and file:// kept, other schemes skipped), deduped on
+  pages); http(s) and file:// addresses kept, every other one skipped, since a
+  `javascript:` tile would run here and could read the key; deduped on
   (url, page), and aborts if the merged doc would exceed the 100 KB cap.
 - `file://` favorites are first-class: `normalizeUrl` converts pasted local
   paths (`C:\…`, `\\server\share`, `/home/…`) to file URLs, file tiles show a

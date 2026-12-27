@@ -416,3 +416,19 @@ test("shortcuts without an id, or with the same one, are all kept", async () => 
   await laptop.run();
   assert.deepEqual(srv.names(), ["A", "B", "C", "D", "E"]);
 });
+
+test("an import refuses every address that is not a web or file address, and says how many", async () => {
+  const d = open(server());
+  const bad = ["javascript:alert(1)", " javascript:alert(1)", "JAVASCRIPT://x/%0aalert(1)", "java\nscript:alert(1)",
+    "data:text/html,x", "vbscript:x", "blob:https://x.example/1", "x.example"];
+  await d.imports(JSON.stringify({ shortcuts: [
+    { name: "Web", url: "https://web.example/" }, { name: "Home server", url: "HTTP://nas.example/" },
+    { name: "Taxes", url: "file:///home/sam/taxes" }, ...bad.map((url, i) => ({ name: "Bad " + i, url })),
+  ] }));
+  assert.deepEqual(d.names(), ["Web", "Home server", "Taxes"]);
+  assert.equal(d.toast(), "Imported 3 shortcuts (8 skipped: not a web or file address)");
+  await d.imports(JSON.stringify([{ name: "Web", url: "https://web.example/" }]));
+  assert.equal(d.toast(), "Imported 0 shortcuts (1 already present)");
+  await d.imports(JSON.stringify([{ name: "Web", url: "https://web.example/" }, { name: "Bad", url: "javascript:1" }]));
+  assert.equal(d.toast(), "Imported 0 shortcuts (1 already present, 1 skipped: not a web or file address)");
+});
