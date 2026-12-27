@@ -10,9 +10,10 @@ import vm from "node:vm";
 import worker from "../favorites/worker.js";
 
 const html = readFileSync(new URL("../favorites/public/index.html", import.meta.url), "utf8");
-const script = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].at(-1)[1];
+const script = mainScript(html);
 const ORIGIN = "https://app.favoritespage.us";
 const KEY = "KEY1-KEY1-KEY1-KEY1";
+function mainScript(page) { return [...page.matchAll(/<script>([\s\S]*?)<\/script>/g)].at(-1)[1]; }
 let calls = 0; // requests still being answered
 const settle = async () => {
   for (let quiet = 0; quiet < 5; quiet = calls ? 0 : quiet + 1) await new Promise(setImmediate);
@@ -40,15 +41,23 @@ function element() {
 function server() {
   const kv = new Map([["token:" + createHash("sha256").update(KEY).digest("hex"), "u1"]]);
   const s = {
-    kv, puts: 0, stale: null, down: false,
+    kv, puts: 0, stale: null, down: false, hangs: false, loseAnswer: false,
+    now: () => Date.now() + s.later, later: 0, // move the clock with `later`
     get doc() { return JSON.parse(kv.get("state:u1") ?? "null"); },
     set doc(d) { kv.set("state:u1", JSON.stringify(d)); },
     names: () => s.doc && s.doc.shortcuts.map((x) => x.name),
-    env: { SHORTCUTS_KV: {
-      get: async (k) => (s.stale && k.startsWith("state:") ? JSON.stringify(s.stale) : kv.get(k)) ?? null,
-      put: async (k, v) => { s.puts++; kv.set(k, v); },
-    } },
+    // Each Cloudflare location keeps what it read, a miss too, for a minute.
+    at: (place) => {
+      const cache = (places[place] ||= new Map());
+      const read = (k) => (s.stale && k.startsWith("state:") ? JSON.stringify(s.stale) : kv.get(k)) ?? null;
+      const keep = (k, value) => { cache.set(k, { value, until: s.now() + 60000 }); return value; };
+      return { SHORTCUTS_KV: {
+        get: async (k) => (place && cache.get(k)?.until > s.now() ? cache.get(k).value : keep(k, read(k))),
+        put: async (k, v) => { s.puts++; kv.set(k, v); keep(k, v); },
+      } };
+    },
   };
+  const places = {};
   return s;
 }
 
@@ -59,13 +68,14 @@ const doc = (names, updatedAt, settings = {}) => ({
 });
 
 // Two pages with the same `disk` are two tabs of one browser.
-function open(srv, disk = { data: new Map(), tabs: [] }) {
+// `place` is the Cloudflare location it reaches; `skew` is how wrong its clock is.
+function open(srv, disk = { data: new Map(), tabs: [] }, { place = "", skew = 0 } = {}) {
   const els = {};
   const $ = (id) => (els[id] ||= element());
   const on = {};
   const timers = new Map();
   let timerId = 0;
-  const tab = { on };
+  const tab = { on, down: false };
   const document = {
     title: "Favorites", visibilityState: "visible", body: element(), documentElement: element(),
     getElementById: $, createElement: element,
@@ -73,11 +83,14 @@ function open(srv, disk = { data: new Map(), tabs: [] }) {
     addEventListener: (type, fn) => (on[type] ||= []).push(fn),
   };
   const write = (key, value) => {
+    if (disk.full) throw new Error("full");
     if (value === null) disk.data.delete(key); else disk.data.set(key, String(value));
     for (const other of disk.tabs) if (other !== tab) for (const fn of other.on.storage || []) fn({ key });
   };
   const page = vm.createContext({
-    document, URL, URLSearchParams, Blob, console,
+    document, URL, URLSearchParams, Blob, console, TextEncoder,
+    AbortSignal: { timeout: (ms) => { const c = new AbortController(); tab.giveUp = () => c.abort(); tab.limit = ms; return c.signal; } },
+    __now: () => srv.now() + skew,
     location: { origin: ORIGIN, search: "", pathname: "/", reload() {} },
     localStorage: {
       getItem: (k) => disk.data.get(k) ?? null,
@@ -89,16 +102,22 @@ function open(srv, disk = { data: new Map(), tabs: [] }) {
     setTimeout: (fn) => { timers.set(++timerId, fn); return timerId; },
     clearTimeout: (id) => timers.delete(id),
     fetch: async (url, init = {}) => {
-      if (srv.down) throw new Error("offline");
+      if (srv.down || tab.down) throw new Error("offline");
+      if (srv.hangs) return new Promise((_, no) => init.signal?.addEventListener("abort", () => no(new Error("timed out"))));
       calls++;
-      try { return await worker.fetch(new Request(url, init), srv.env, null); } finally { calls--; }
+      try {
+        const res = await worker.fetch(new Request(url, { ...init, signal: null }), srv.at(place), null);
+        if (srv.loseAnswer && init.method === "PUT") throw new Error("offline");
+        return res;
+      } finally { calls--; }
     },
   });
   page.window = page;
   disk.tabs.push(tab);
+  vm.runInContext("Date.now = __now;", page);
   vm.runInContext(script, page);
   const device = {
-    disk, $,
+    disk, $, tab,
     names: () => JSON.parse(disk.data.get("favorites:state") ?? '{"shortcuts":[]}').shortcuts.map((s) => s.name),
     shown: () => $("grid").children.map((t) => t.children[1].textContent),
     state: () => JSON.parse(disk.data.get("favorites:state")),
@@ -119,15 +138,17 @@ function open(srv, disk = { data: new Map(), tabs: [] }) {
       $("editUrl").value = url;
       await $("editForm").fire("submit");
     },
-    remove: async (name) => {
+    edit: async (name) => {
       const sc = device.state().shortcuts.find((s) => s.name === name);
       vm.runInContext(`openEditDialog(state.shortcuts.find((s) => s.id === ${JSON.stringify(sc.id)}))`, page);
+    },
+    remove: async (name) => {
+      await device.edit(name);
       await $("deleteBtn").fire("click");
       await $("deleteBtn").fire("click");
     },
     rename: async (from, to) => {
-      const sc = device.state().shortcuts.find((s) => s.name === from);
-      vm.runInContext(`openEditDialog(state.shortcuts.find((s) => s.id === ${JSON.stringify(sc.id)}))`, page);
+      await device.edit(from);
       $("editName").value = to;
       await $("editForm").fire("submit");
     },
@@ -147,13 +168,14 @@ function open(srv, disk = { data: new Map(), tabs: [] }) {
       await $("importFile").fire("change");
     },
     look: async () => { for (const fn of on.visibilitychange || []) fn(); await device.run(); },
-    reopen: () => { disk.tabs.splice(disk.tabs.indexOf(tab), 1); return open(srv, disk); },
+    close: () => { disk.tabs.splice(disk.tabs.indexOf(tab), 1); },
+    reopen: () => { device.close(); return open(srv, disk, { place, skew }); },
   };
   return device;
 }
 
-async function synced(srv) {
-  const d = open(srv);
+async function synced(srv, options) {
+  const d = open(srv, undefined, options);
   await d.save({ setToken: KEY });
   await d.run();
   return d;
@@ -266,18 +288,18 @@ test("an old copy from the server neither replaces a newer one nor is written ba
   assert.deepEqual(d.names(), ["Mail", "From the phone"]);
 });
 
-test("a device that synced with an older version of the page carries on", async () => {
+test("a device that synced with an older version of the page keeps what only it has, and says so", async () => {
   const srv = server();
   srv.doc = doc(["Mail"], 2000);
   const disk = { data: new Map([
     ["favorites:sync", JSON.stringify({ token: KEY })],
-    ["favorites:state", JSON.stringify(doc(["Mail", "Deleted on the phone"], 1000))],
+    ["favorites:state", JSON.stringify(doc(["Mail", "Added on the plane"], 1000))],
   ]), tabs: [] };
   const d = open(srv, disk);
   await d.run();
-  assert.deepEqual(d.names(), ["Mail"]);
-  assert.equal(srv.puts, 0);
-  assert.deepEqual(Object.keys(srv.doc).sort(), ["settings", "shortcuts", "updatedAt"]);
+  assert.deepEqual(srv.names(), ["Mail", "Added on the plane"]);
+  assert.equal(d.toast(), "Added 1 shortcut from this device to your synced favorites");
+  assert.deepEqual(Object.keys(srv.doc).sort(), ["seen", "settings", "shortcuts", "updatedAt"]);
 });
 
 test("an edit after the key ended stays on the device and says so", async () => {
@@ -462,3 +484,416 @@ test("a drag held while the server answers is not redrawn, and what it brought c
   await d.run();
   assert.deepEqual(d.shown(), ["Bank", "Mail", "Phone"]);
 });
+
+/* ---------- found by an independent reader, 2026-12-27 ---------- */
+
+const MIN = 60000;
+const PHONE = { place: "cellular" };
+const LAPTOP = { place: "home" };
+const wait = (srv, ms) => { srv.later += ms; };
+
+for (const copy of [undefined, "null", "{}"]) {
+  test(`a lost server copy (${copy}) is put back by the first device that looks`, async () => {
+    const srv = server();
+    srv.doc = doc(["Mail", "Bank"], 1000);
+    const laptop = await synced(srv);
+    if (copy) srv.kv.set("state:u1", copy); else srv.kv.delete("state:u1");
+    await laptop.look();
+    assert.deepEqual(srv.names(), ["Mail", "Bank"]);
+    const phone = await synced(srv);
+    await phone.add("Phone");
+    await phone.run();
+    await laptop.look();
+    assert.deepEqual(laptop.names(), ["Mail", "Bank", "Phone"]);
+  });
+}
+
+for (const damaged of [null, "{", '{"shortcuts":1}']) {
+  test(`favorites damaged in this browser (${damaged}) come back, and nobody loses any`, async () => {
+    const srv = server();
+    srv.doc = doc(["Mail", "Bank"], 1000);
+    let d = await synced(srv);
+    if (damaged) d.disk.data.set("favorites:state", damaged); else d.disk.data.delete("favorites:state");
+    srv.down = true;
+    d = d.reopen();
+    assert.deepEqual(d.shown(), ["Bank", "Mail"], "they are in the last synced copy, so offline works too");
+    await d.add("One");
+    srv.down = false;
+    await d.run();
+    assert.deepEqual(srv.names(), ["Mail", "Bank", "One"]);
+  });
+}
+
+test("a phone set up seconds before a laptop cannot cost the laptop its list, however late it looks", async () => {
+  const srv = server();
+  const laptop = open(srv, undefined, LAPTOP);
+  await laptop.imports(JSON.stringify(Array.from({ length: 60 }, (_, i) => ({ name: "L" + i, url: `https://l${i}.example/` }))));
+  const phone = await synced(srv, PHONE);
+  wait(srv, 15000);
+  await laptop.save({ setToken: KEY });
+  await laptop.run();
+  wait(srv, 15000);
+  await phone.add("P1");
+  await phone.run();
+  assert.deepEqual(srv.names(), ["P1"], "KV let the phone write over a list it never saw");
+  wait(srv, 9 * MIN);
+  await phone.add("P2");
+  await phone.run();
+  await laptop.look();
+  assert.equal(laptop.names().length, 62);
+  assert.equal(srv.names().length, 62);
+});
+
+test("favorites added offline survive an edit elsewhere seconds before they are sent", async () => {
+  const srv = server();
+  srv.doc = doc(["Mail", "Bank"], 1000);
+  const laptop = await synced(srv, LAPTOP);
+  const phone = await synced(srv, PHONE);
+  phone.tab.down = true;
+  for (const n of ["o1", "o2"]) await phone.add(n);
+  wait(srv, 1000);
+  await laptop.add("fromLaptop");
+  await laptop.rename("Bank", "My bank");
+  await laptop.run();
+  phone.tab.down = false;
+  wait(srv, 20000);
+  await phone.look();
+  assert.deepEqual(srv.names(), ["Mail", "Bank", "o1", "o2"]);
+  for (const d of [laptop, phone, laptop]) { wait(srv, 2 * MIN); await d.look(); }
+  for (const d of [laptop, phone]) assert.deepEqual(d.names().sort(), ["Mail", "My bank", "fromLaptop", "o1", "o2"].sort());
+});
+
+test("a device that only looked keeps what a crossed write dropped", async () => {
+  const srv = server();
+  srv.doc = doc(["Mail"], 1000);
+  const phone = await synced(srv, PHONE);
+  const laptop = await synced(srv, LAPTOP);
+  const office = await synced(srv, LAPTOP);
+  await laptop.add("X");
+  await laptop.run();
+  await office.look();
+  await phone.add("P");
+  await phone.run();
+  wait(srv, 9 * MIN);
+  await office.look(); // the laptop is never opened again
+  assert.deepEqual(srv.names().sort(), ["Mail", "P", "X"]);
+});
+
+test("a favorite deleted elsewhere a minute after it was added stays deleted", async () => {
+  const srv = server();
+  srv.doc = doc(["Mail"], 1000);
+  const laptop = await synced(srv, LAPTOP);
+  const phone = await synced(srv, PHONE);
+  await laptop.add("X");
+  await laptop.run();
+  wait(srv, 70000);
+  await phone.look();
+  await phone.remove("X");
+  await phone.run();
+  wait(srv, 70000);
+  await laptop.look();
+  assert.deepEqual([srv.names(), laptop.names()], [["Mail"], ["Mail"]]);
+});
+
+test("a clock a day wrong neither hides a write nor drops one", async () => {
+  for (const skew of [-1440 * MIN, 1440 * MIN]) {
+    const srv = server();
+    srv.doc = doc(["Mail"], 1000);
+    const laptop = await synced(srv, LAPTOP);
+    const phone = await synced(srv, { ...PHONE, skew });
+    await laptop.add("L");
+    await laptop.run();
+    await phone.add("P");
+    await phone.run();
+    for (const d of [laptop, phone]) { wait(srv, 2 * MIN); await d.look(); }
+    for (const d of [srv, laptop, phone]) assert.deepEqual(d.names().sort(), ["L", "Mail", "P"]);
+  }
+});
+
+test("a write whose answer was lost is known as ours, so a later deletion holds", async () => {
+  const srv = server();
+  srv.doc = doc(["Mail"], 1000);
+  let laptop = await synced(srv);
+  const phone = await synced(srv);
+  srv.loseAnswer = true;
+  await laptop.add("X");
+  await laptop.run();
+  srv.loseAnswer = false;
+  await phone.look();
+  await phone.remove("X");
+  await phone.run();
+  laptop = laptop.reopen();
+  await laptop.run();
+  assert.deepEqual([srv.names(), laptop.names()], [["Mail"], ["Mail"]]);
+});
+
+test("a write whose answer was lost is not sent twice", async () => {
+  const srv = server();
+  srv.doc = doc(["Mail"], 1000);
+  const laptop = await synced(srv);
+  srv.loseAnswer = true;
+  await laptop.add("X");
+  await laptop.run();
+  srv.loseAnswer = false;
+  const { puts } = srv;
+  await laptop.look();
+  assert.deepEqual([srv.names(), srv.puts], [["Mail", "X"], puts]);
+});
+
+for (const typo of [false, true]) {
+  test(`a favorite deleted while the key was ${typo ? "mistyped" : "lapsed"} stays deleted under the ${typo ? "right" : "new"} one`, async () => {
+    const srv = server();
+    srv.doc = doc(["Mail", "Bank"], 1000);
+    const d = await synced(srv);
+    const again = typo ? KEY : "KEY2-KEY2-KEY2-KEY2";
+    if (typo) await d.save({ setToken: "KEY1-KEY1-KEY1-KEYI" });
+    else srv.kv.clear(), srv.doc = doc(["Mail", "Bank"], 1000);
+    await d.run();
+    await d.remove("Bank");
+    await d.add("Meanwhile");
+    await d.run();
+    srv.kv.set("token:" + createHash("sha256").update(again).digest("hex"), "u1");
+    await d.save({ setToken: again });
+    await d.run();
+    assert.deepEqual(srv.names(), ["Mail", "Meanwhile"]);
+  });
+}
+
+test("a key for another account brings this device's favorites along, whatever their dates", async () => {
+  for (const updatedAt of [500, 9e12]) {
+    const srv = server();
+    srv.doc = doc(["Mail", "Bank"], 1000);
+    const d = await synced(srv);
+    srv.doc = doc(["Work"], updatedAt);
+    srv.kv.set("token:" + createHash("sha256").update("KEY2").digest("hex"), "u1");
+    await d.save({ setToken: "KEY2" });
+    await d.run();
+    assert.deepEqual(srv.names().sort(), ["Bank", "Mail", "Work"]);
+  }
+});
+
+test("a read that never answers is given up after 15 seconds, and the edit goes out", async () => {
+  const srv = server();
+  srv.doc = doc(["Mail"], 1000);
+  const d = await synced(srv);
+  srv.hangs = true;
+  const looking = d.look();
+  await d.add("X");
+  await d.run();
+  assert.equal(d.tab.limit, 15000);
+  srv.hangs = false;
+  d.tab.giveUp();
+  await looking;
+  await d.run();
+  assert.deepEqual(srv.names(), ["Mail", "X"]);
+});
+
+test("a full browser says so, shows the favorite, still syncs it, and keeps it when the tab is left", async () => {
+  const srv = server();
+  srv.doc = doc(["Mail"], 1000);
+  const d = await synced(srv);
+  d.disk.full = true;
+  await d.add("X");
+  assert.equal(d.toast(), "This browser couldn't save that. Its storage may be full.");
+  assert.deepEqual(d.shown(), ["Mail", "X"]);
+  await d.look();
+  assert.deepEqual(d.shown(), ["Mail", "X"]);
+  assert.deepEqual(srv.names(), ["Mail", "X"]);
+  d.disk.full = false;
+  await d.look();
+  assert.deepEqual(d.names(), ["Mail", "X"]);
+});
+
+test("saving an edit to a favorite deleted elsewhere puts it back", async () => {
+  const srv = server();
+  srv.doc = doc(["Mail", "Bank"], 1000);
+  const laptop = await synced(srv);
+  const phone = await synced(srv);
+  await laptop.edit("Bank");
+  await phone.remove("Bank");
+  await phone.run();
+  await laptop.look();
+  assert.deepEqual(laptop.names(), ["Mail"]);
+  laptop.$("editName").value = "My bank";
+  await laptop.$("editForm").fire("submit");
+  await laptop.run();
+  assert.deepEqual(srv.names(), ["Mail", "My bank"]);
+});
+
+test("Settings left open in one tab does not erase the key entered in another", async () => {
+  const srv = server();
+  srv.doc = doc(["Mail"], 1000);
+  const a = open(srv);
+  const b = open(srv, a.disk);
+  await b.$("settingsBtn").fire("click");
+  await a.save({ setToken: KEY });
+  await a.run();
+  b.$("setBgColor").value = "#222222";
+  await b.$("settingsSave").fire("click");
+  await b.run();
+  assert.equal(JSON.parse(a.disk.data.get("favorites:sync")).token, KEY);
+  assert.equal(srv.doc.settings.bgColor, "#222222");
+  await b.save({ setToken: "" });
+  assert.equal(a.disk.data.has("favorites:sync"), false, "clearing the key on purpose still works");
+});
+
+test("an import too big for the server is refused whole, counted in bytes", async () => {
+  const d = open(server());
+  await d.add("Mail");
+  await d.imports(JSON.stringify(Array.from({ length: 480 }, (_, i) =>
+    ({ name: "\u6536\u85cf\u5939".repeat(12) + i, url: `https://a${i}.example/${"y".repeat(50)}` }))));
+  assert.equal(d.toast(), "Import too large — it would exceed the 100 KB sync limit");
+  await d.add("Bank");
+  assert.deepEqual(d.names(), ["Mail", "Bank"]);
+});
+
+test("nothing is said to be synced until it is", async () => {
+  const srv = server();
+  const big = (p) => JSON.stringify(Array.from({ length: 330 }, (_, i) =>
+    ({ name: `${p} ${i} `.padEnd(40, "x"), url: `https://${p}${i}.example/${"y".repeat(60)}` })));
+  const [laptop, phone] = [open(srv), open(srv)];
+  for (const [d, p] of [[laptop, "a"], [phone, "b"]]) {
+    await d.imports(big(p));
+    await d.save({ setToken: KEY });
+    await d.run();
+  }
+  assert.equal(phone.names().length, 660);
+  assert.equal(phone.toast(), "Push failed");
+  assert.equal(srv.names().length, 330);
+});
+
+test("a tab still on the old page cannot wipe what a new tab added", async () => {
+  const srv = server();
+  srv.doc = { ...doc(["Mail", "Bank"], 1000), seen: {} };
+  const tab = await synced(srv);
+  await tab.add("First");
+  await tab.run();
+  const before = tab.disk.data.get("favorites:state");
+  await tab.add("New");
+  await tab.run();
+  // The old page saves the list it loaded, plus its own addition, and pushes it.
+  const old = JSON.parse(before);
+  old.shortcuts.push({ id: "old1", name: "Old tab", url: "https://old.example/" });
+  old.updatedAt = srv.now() + 5;
+  srv.doc = old;
+  tab.disk.data.set("favorites:state", JSON.stringify(old));
+  const later = tab.reopen();
+  await later.run();
+  assert.deepEqual(srv.names().sort(), ["Bank", "First", "Mail", "New", "Old tab"]);
+});
+
+for (const [when, key, seen] of [["synced", KEY, true], ["synced, opened before the update", KEY, false], ["no key", "", false]]) {
+  test(`an unsent favorite survives a save by a tab on the old page (${when})`, async () => {
+    const srv = server();
+    const tab = open(srv);
+    await tab.add("Mail");
+    await tab.save({ setToken: key });
+    await tab.run();
+    // What the old page loaded; before the update, no document had `seen`.
+    const old = tab.state();
+    if (!seen) delete old.seen;
+    tab.tab.down = true;
+    await tab.add("New");
+    await tab.run();
+    old.shortcuts.push({ id: "old1", name: "Old tab", url: "https://old.example/" });
+    old.updatedAt = srv.now() + 5;
+    tab.disk.data.set("favorites:state", JSON.stringify(old));
+    tab.tab.down = false;
+    for (const fn of tab.tab.on.storage) fn({});
+    await tab.run();
+    assert.deepEqual(tab.names().sort(), ["Mail", "New", "Old tab"]);
+    assert.deepEqual(tab.shown().sort(), ["Mail", "New", "Old tab"]);
+    if (key) assert.deepEqual(srv.names().sort(), ["Mail", "New", "Old tab"], "and it is sent");
+  });
+}
+
+test("a full browser with no key keeps the favorite while its tab is open", async () => {
+  const d = open(server());
+  await d.add("Bank");
+  d.disk.full = true;
+  await d.add("Mail");
+  await d.look();
+  assert.deepEqual(d.shown(), ["Bank", "Mail"]);
+  d.disk.full = false;
+  await d.look();
+  assert.deepEqual(d.names(), ["Bank", "Mail"]);
+});
+
+test("a deletion that crossed several of this device's writes still holds", async () => {
+  const srv = server();
+  srv.doc = { ...doc(["Mail", "Bank"], 1000), seen: { other: 1000 } };
+  const laptop = await synced(srv, LAPTOP);
+  const phone = await synced(srv, PHONE);
+  for (const n of ["l1", "l2", "l3"]) { await laptop.add(n); await laptop.run(); wait(srv, 5000); }
+  await phone.remove("Bank");
+  await phone.run();
+  for (const d of [laptop, phone]) { wait(srv, 2 * MIN); await d.look(); }
+  assert.deepEqual(srv.names().sort(), ["Mail", "l1", "l2", "l3"]);
+});
+
+// Three devices, two Cloudflare locations, wrong clocks, and edits seconds apart.
+// Whatever the order, nothing that nobody deleted may be missing at the end.
+for (let seed = 1; seed <= 40; seed++) {
+  test(`random run ${seed}: no favorite is lost`, async (t) => {
+    let n = seed * 7919;
+    const rnd = () => (n = (n * 1103515245 + 12345) % 2147483648) / 2147483648;
+    const pick = (list) => list[Math.floor(rnd() * list.length)];
+    const srv = server();
+    const day = 1440 * MIN;
+    const devices = [];
+    const [kept, deleted, named, log] = [new Set(), new Set(), new Map(), []];
+    for (const [i, options] of [{ place: "A", skew: 0 }, { place: "B", skew: pick([0, -day, day]) }, { place: pick(["A", "B"]), skew: pick([0, 3 * 60 * MIN]) }].entries()) {
+      const d = open(srv, undefined, options);
+      for (const name of [`s${i}a`, `s${i}b`]) await d.add(name);
+      await d.save({ setToken: KEY });
+      await d.run();
+      for (const sc of d.state().shortcuts) kept.add(sc.id);
+      devices.push(d);
+      wait(srv, rnd() * 30000);
+    }
+    for (let step = 0; step < 60; step++) {
+      const i = Math.floor(rnd() * 3);
+      let d = devices[i];
+      const list = d.state().shortcuts;
+      const act = rnd();
+      const sc = pick(list);
+      if (act < 0.3 || list.length < 3) {
+        await d.add("t" + step);
+        kept.add(d.state().shortcuts.at(-1).id);
+        log.push(`${i}+t${step}`);
+      } else if (act < 0.45) {
+        await d.remove(sc.name);
+        deleted.add(sc.id);
+        log.push(`${i}-${sc.name}`);
+      } else if (act < 0.62) {
+        await d.rename(sc.name, "r" + step);
+        named.set(sc.id, "r" + step);
+        log.push(`${i}:${sc.name}>r${step}`);
+      } else if (act < 0.74) {
+        d.reorder(list.map((x) => x.name).sort(() => rnd() - 0.5));
+        log.push(`${i}drag`);
+      } else if (act < 0.84) {
+        d.tab.down = !d.tab.down;
+        log.push(`${i}${d.tab.down ? "off" : "on"}`);
+      } else if (act < 0.9) {
+        const down = d.tab.down;
+        d = devices[i] = d.reopen();
+        d.tab.down = down;
+        log.push(`${i}reopen`);
+      }
+      srv.loseAnswer = rnd() < 0.05;
+      if (rnd() < 0.5) await d.look(); else await d.run();
+      srv.loseAnswer = false;
+      wait(srv, rnd() < 0.7 ? rnd() * 25000 : 60000 + rnd() * 9 * MIN);
+    }
+    for (const d of devices) d.tab.down = false;
+    for (let round = 0; round < 3; round++) for (const d of devices) { wait(srv, 2 * MIN); await d.look(); }
+    const end = srv.doc.shortcuts.map((sc) => sc.id);
+    const lost = [...kept].filter((id) => !deleted.has(id) && !end.includes(id));
+    assert.deepEqual(lost, [], log.join(" "));
+    for (const d of devices) assert.deepEqual(d.state().shortcuts, srv.doc.shortcuts, "the devices disagree: " + log.join(" "));
+    const back = end.filter((id) => deleted.has(id)).length;
+    const names = srv.doc.shortcuts.filter((sc) => named.has(sc.id) && named.get(sc.id) !== sc.name).length;
+    if (process.env.COUNT) console.log(`run ${seed}: ${kept.size} added, ${deleted.size} deleted, ${back} back, ${named.size} renamed, ${names} not the last name`);
+  });
+}
