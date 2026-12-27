@@ -13,7 +13,13 @@
   if (location.hostname === "app.favoritespage.us") {
     const tag = document.createElement("script");
     tag.dataset.domain = "app.favoritespage.us";
-    tag.src = "https://plausible.thompsonblack.us/js/script.outbound-links.file-downloads.tagged-events.js";
+    // Only the manual version. The outbound-links and file-downloads versions
+    // send the full address of every favorite a person opens, and the plain one
+    // sends this page's whole address, where ?p= names one of their pages.
+    tag.src = "https://plausible.thompsonblack.us/js/script.manual.js";
+    // The script also sends the whole referrer, and that can be private too.
+    Object.defineProperty(document, "referrer", { value: "" });
+    tag.onload = () => window.plausible("pageview", { u: location.origin + "/" });
     document.head.append(tag);
   }
 </script>
