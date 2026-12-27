@@ -68,7 +68,8 @@ function open(srv, disk = { data: new Map(), tabs: [] }) {
   const tab = { on };
   const document = {
     title: "Favorites", visibilityState: "visible", body: element(), documentElement: element(),
-    getElementById: $, createElement: element, querySelector: () => null,
+    getElementById: $, createElement: element,
+    querySelector: (s) => (s === ".tile.lifted" && tab.dragging ? element() : null),
     addEventListener: (type, fn) => (on[type] ||= []).push(fn),
   };
   const write = (key, value) => {
@@ -130,6 +131,7 @@ function open(srv, disk = { data: new Map(), tabs: [] }) {
       $("editName").value = to;
       await $("editForm").fire("submit");
     },
+    drag: (on) => { tab.dragging = on; },
     reorder: (names) => {
       const ids = names.map((n) => device.state().shortcuts.find((s) => s.name === n).id);
       $("grid").children = ids.map((id) => ({ dataset: { id } }));
@@ -431,4 +433,32 @@ test("an import refuses every address that is not a web or file address, and say
   assert.equal(d.toast(), "Imported 0 shortcuts (1 already present)");
   await d.imports(JSON.stringify([{ name: "Web", url: "https://web.example/" }, { name: "Bad", url: "javascript:1" }]));
   assert.equal(d.toast(), "Imported 0 shortcuts (1 already present, 1 skipped: not a web or file address)");
+});
+
+test("a drag held while another tab adds a favorite is not redrawn, and drops without losing it", async () => {
+  const a = open(server());
+  await a.add("One");
+  await a.add("Two");
+  const b = open(server(), a.disk);
+  a.drag(true);
+  await b.add("Three");
+  assert.deepEqual(a.shown(), ["One", "Two"]);
+  a.drag(false);
+  a.reorder(["Two", "One"]);
+  assert.deepEqual(a.names(), ["Two", "One", "Three"]);
+});
+
+test("a drag held while the server answers is not redrawn, and what it brought comes after", async () => {
+  const srv = server();
+  srv.doc = doc(["Mail", "Bank"], 1000);
+  const d = open(srv);
+  await d.save({ setToken: KEY });
+  await d.run();
+  srv.doc = doc(["Mail", "Bank", "Phone"], 2000);
+  d.drag(true);
+  await d.look();
+  assert.deepEqual(d.shown(), ["Bank", "Mail"]);
+  d.drag(false);
+  await d.run();
+  assert.deepEqual(d.shown(), ["Bank", "Mail", "Phone"]);
 });

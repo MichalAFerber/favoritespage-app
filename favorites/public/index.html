@@ -818,7 +818,8 @@ function commitGridOrder() {
     state.shortcuts.filter((sc) => pageOf(sc) === currentPage).map((sc) => [sc.id, sc])
   );
   const others = state.shortcuts.filter((sc) => pageOf(sc) !== currentPage);
-  state.shortcuts = others.concat(ids.map((id) => onPage.get(id)).filter(Boolean));
+  // Another tab may have added some during the drag; those go last.
+  state.shortcuts = others.concat([...new Set([...ids, ...onPage.keys()])].map((id) => onPage.get(id)).filter(Boolean));
   persist();
 }
 
@@ -1343,12 +1344,16 @@ if (focusSearchOnLoad && !document.querySelector("dialog[open]") && document.act
 // Another tab of this browser saved something. Its edits are in this storage,
 // so take them before this tab writes the whole document again.
 function readStorage() {
-  if (document.querySelector(".tile.lifted")) { // never redraw the grid mid-drag
-    setTimeout(readStorage, 500);
-    return;
-  }
   state = loadState();
   syncConfig = loadSyncConfig();
+  redraw();
+}
+
+function redraw() {
+  if (document.querySelector(".tile.lifted")) { // never redraw the grid mid-drag
+    setTimeout(redraw, 500);
+    return;
+  }
   render();
   applySettings();
 }
