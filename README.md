@@ -45,7 +45,7 @@ favorites/
 - **Icon proxy** — `/icon` is unauthenticated and always returns an image, so the browser never talks to third-party icon services directly and never logs a `404`. Results are edge-cached for days; bumping the `v=` in the icon URL invalidates the cache when the resolution logic changes.
 - **Auth** — the bearer token *is* the identity. The Worker hashes it (SHA-256) and looks up `token:<hash>` → `userId` in KV; the user's document lives at `state:<userId>`. Plaintext tokens are never stored server-side, and the sync token lives only in each device's local storage — never inside the synced document.
 - **State document** — one JSON blob per user: `shortcuts` (each with a name, url, and optional `iconUrl` / `page`) plus `settings` (theme, desktop and mobile wallpaper URLs, background color, search URL, and per-page sort mode). The device-local default page is deliberately *not* in it.
-- **Sync model** — last-write-wins on the document's `updatedAt`, whole document, per user. Two of *your own* devices editing offline resolve to the newest write; different users can never touch each other's documents. No merging, no CRDTs — deliberately.
+- **Sync model** — last-write-wins on the document's `updatedAt`, whole document, per user. Two of *your own* devices editing offline resolve to the newest write; different users can never touch each other's documents. A device that already has favorites when it gets a token adds them to the synced ones; it never replaces them.
 - **Storage** — Workers KV, two key shapes (`token:<hash>` and `state:<userId>`), 100 KB cap per user document. The free tier allows 1,000 KV writes per day across all users; a handful of active users is fine.
 
 ## The marketing site (favoritespage.us)

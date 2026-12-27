@@ -89,9 +89,17 @@ that shortcut. `page` is optional — it assigns the shortcut to a named page
 (lowercase-normalized) shown via `?p=<page>` in the UI; absent means the
 main page.
 
-Conflict model is last-write-wins on `updatedAt`, whole document, per user.
-This is deliberate — users never share a document, so do not introduce
-merging, CRDTs, or per-item versioning.
+Conflict model is last-write-wins on `updatedAt`, whole document, per user,
+with one exception: a device that gets a key adds its own shortcuts to what
+the server holds, and never writes before it has read with that key. Until
+2026-12 a new device could replace every synced favorite with its own empty
+list. Users never share a document, so do not introduce CRDTs or per-item
+versioning; the document shape above stays as it is, because older open pages
+still read and write it. `test/sync.test.mjs` checks this in CI.
+
+The client keeps the server's last seen document beside the token
+(`favorites:sync` = `{ token, base }`), so it writes only when something
+changed and ignores an old copy from a KV cache.
 
 The sync token lives only in device-local storage on the client and is
 intentionally excluded from the synced document. Keep that separation. The
@@ -198,9 +206,9 @@ users is fine; watch this before inviting more.
   param = main page. Filtering is display-only — pages live inside the one
   synced document, and page names are normalized to lowercase.
 - Device-local storage holds exactly three things, none of them synced: the
-  sync token, the default page (which page a bare URL opens; explicit `?p=`
-  always wins, and the Home chip links to `?p=` as the escape hatch), and
-  nothing else. Keep it that way.
+  sync token, the server's last seen document, and the default page (which page
+  a bare URL opens; explicit `?p=` always wins, and the Home chip links to `?p=`
+  as the escape hatch). Keep it that way.
 - Sort is per page: alphabetical by default, `"manual"` via the header
   toggle. Manual mode = long-press lifts a tile, drag reorders, release
   without movement opens the edit dialog. Drag listeners go on `document`
