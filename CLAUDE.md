@@ -209,7 +209,7 @@ users is fine; watch this before inviting more.
 
 - Single file. Inline CSS + JS. No bundler, no npm, no CDN dependencies —
   with one deliberate exception: a small inline `<script>` in `<head>`
-  that loads the self-hosted Plausible instance (`plausible.thompsonblack.us`)
+  that loads the self-hosted Plausible instance (`plausible.tgwab.us`)
   for privacy-friendly, cookieless analytics, but only when
   `location.hostname` is `app.favoritespage.us`, so self-hosted copies send
   it nothing. Do not remove it as "a CDN dependency"; it is intentional.
