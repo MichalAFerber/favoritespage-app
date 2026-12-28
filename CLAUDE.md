@@ -76,7 +76,8 @@ State document shape (per user):
 {
   "shortcuts": [{ "id": "sc_...", "name": "GitHub", "url": "https://github.com", "iconUrl": "https://…/icon.png", "page": "homelab" }],
   "settings": { "theme": "dark", "wallpaperUrl": "", "wallpaperUrlMobile": "", "bgColor": "", "searchUrl": "", "pageSort": { "homelab": "manual" } },
-  "updatedAt": 1751600000000
+  "updatedAt": 1751600000000.42,
+  "seen": { "k3f9x2ab": 1751600000000.42 }
 }
 ```
 
@@ -89,9 +90,60 @@ that shortcut. `page` is optional — it assigns the shortcut to a named page
 (lowercase-normalized) shown via `?p=<page>` in the UI; absent means the
 main page.
 
-Conflict model is last-write-wins on `updatedAt`, whole document, per user.
-This is deliberate — users never share a document, so do not introduce
-merging, CRDTs, or per-item versioning.
+Conflict model: every write is preceded by a read, and `merge()` combines the
+two when both changed. For each shortcut and each setting, the side that
+changed it since the last sync wins; if both did, the newer `updatedAt` does.
+A device that gets a key adds its own shortcuts to what the server holds, and
+never writes before it has read with that key. Until 2026-12 this was
+last-write-wins on the whole document, and a new device could replace every
+synced favorite with its own empty list.
+
+The rule above all others: no path may leave a person with fewer favorites
+than they had, without a word. When the page can't tell, it keeps both sides,
+even though a deleted favorite may then come back.
+
+KV can serve a copy a minute old or more, so two devices edited in the same
+minute can each write without having seen the other. The later write replaces
+the earlier one on the server, and that is not limited to one edit: if a new
+device writes before it can see another's list, it is that whole list. The
+device whose write was replaced still has everything, and puts it back the
+next time its page is opened or looked at. So does a device that only read the
+lost favorite, also when the server itself went back to an older document (an
+old open tab, or a restored backup). When the server's copy has nothing new to
+that device, it waits until two minutes after its own last sync: sooner, that
+copy may only be an old one from a cache. Until then the server and the other
+devices are missing it, and if that browser's data is cleared first, it is gone.
+Only a store that is not eventually consistent (a Durable Object) removes that.
+
+`seen` is how the page can tell. It maps each browser (a random label, made
+with the key) to the `updatedAt` of the last write by that browser that the
+document includes. If the server's `seen` lacks a write this device knows of,
+that write was replaced, so the page merges instead of taking the server's
+copy. Never compare `updatedAt` across devices for this: clocks differ. A page
+from before 2026-12 hands `seen` on without adding its own write, which
+`received()` notes under `"-"`.
+
+Two things would break `seen`, so the page guards them:
+
+- Two browsers with one label: a copied profile, or a browser restored from a
+  backup. Each keeps the time of its own last write (`sent`), and when the
+  server shows a later one under its label, `rename()` gives it a new label.
+  Labels are never removed; each adds about 40 bytes.
+- A label's time going down, after a clock is set back. `later()` times a write
+  after everything the document holds. The random fraction keeps two browsers
+  that still share a label from choosing the same time.
+
+Do not go further: no CRDTs, no per-item
+versioning, and no change to the other fields, because older open pages still
+read and write them. `test/sync.test.mjs` checks all of this in CI.
+
+The client keeps the server's last seen document beside the token
+(`favorites:sync` = `{ token, me, sent, base, at, prev, since }`), so it writes only when
+something changed and ignores an old copy from a KV cache. `me` is this
+browser's label in `seen`, and `sent` the time of its last write; `at` is when
+`base` last changed; `prev` is an earlier `base`, set at `since`, for merging
+with a write that crossed one of ours. An exported file has only `shortcuts` and
+`settings`.
 
 The sync token lives only in device-local storage on the client and is
 intentionally excluded from the synced document. Keep that separation. The
@@ -198,9 +250,10 @@ users is fine; watch this before inviting more.
   param = main page. Filtering is display-only — pages live inside the one
   synced document, and page names are normalized to lowercase.
 - Device-local storage holds exactly three things, none of them synced: the
-  sync token, the default page (which page a bare URL opens; explicit `?p=`
-  always wins, and the Home chip links to `?p=` as the escape hatch), and
-  nothing else. Keep it that way.
+  sync token, sync's own record of what the server held (see the conflict
+  model), and the default page (which page
+  a bare URL opens; explicit `?p=` always wins, and the Home chip links to `?p=`
+  as the escape hatch). Keep it that way.
 - Sort is per page: alphabetical by default, `"manual"` via the header
   toggle. Manual mode = long-press lifts a tile, drag reorders, release
   without movement opens the edit dialog. Drag listeners go on `document`
@@ -208,7 +261,8 @@ users is fine; watch this before inviting more.
   capture cannot be used.
 - Settings → Data: Export downloads the state JSON; Import merges (never
   replaces) a favorites JSON or a Netscape bookmarks HTML (folders become
-  pages; http(s) and file:// kept, other schemes skipped), deduped on
+  pages); http(s) and file:// addresses kept, every other one skipped, since a
+  `javascript:` tile would run here and could read the key; deduped on
   (url, page), and aborts if the merged doc would exceed the 100 KB cap.
 - `file://` favorites are first-class: `normalizeUrl` converts pasted local
   paths (`C:\…`, `\\server\share`, `/home/…`) to file URLs, file tiles show a
@@ -267,5 +321,5 @@ users is fine; watch this before inviting more.
 | 401 for everyone | Token mappings gone from KV (namespace wiped?). Check `kv key list --remote` for `token:` keys. |
 | Domain not resolving | Route missing — check `wrangler deploy` output created the custom domain; zone must be favoritespage.us in the TGWAB account. |
 | "Push failed" in UI, tail shows 413 | That user's state > 100 KB. Find what bloated it (`kv key get "state:<userId>" --remote \| wc -c`) — likely a data-URL pasted as wallpaper or icon. |
-| Edits from one device vanish | Expected under last-write-wins if two of the *same user's* devices edited while one was offline. Newest `updatedAt` wins. Not a bug. Different users can never affect each other's documents. |
+| Edits from one device are missing on the others | Two devices of the *same user* wrote within about a minute, and the later write replaced the earlier one (see the conflict model). Open the page on the device that made the edits: it puts them back. Different users can never affect each other's documents. |
 | Icons blank | DuckDuckGo icon service hiccup or new TLD — fallback avatar should show; if not, check `img.onerror` wiring. Or the shortcut's `iconUrl` override points at a dead image. |

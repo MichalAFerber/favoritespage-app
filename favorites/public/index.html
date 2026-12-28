@@ -418,7 +418,7 @@
 /* ---------- constants & storage ---------- */
 
 const LS_STATE = "favorites:state"; // synced document (shortcuts + settings)
-const LS_SYNC  = "favorites:sync";  // device-local: { token } — never synced
+const LS_SYNC  = "favorites:sync";  // device-local: { token, base, prev, since, me } — never synced
 const LS_DEFAULT_PAGE = "favorites:defaultPage"; // device-local — never synced
 
 // The API is always served by the same Worker as this page.
@@ -433,6 +433,7 @@ function defaultState() {
     // searchUrl is the search box's URL template; "" = DEFAULT_SEARCH_URL.
     settings: { theme: "dark", wallpaperUrl: "", wallpaperUrlMobile: "", bgColor: "", searchUrl: "", pageSort: {} },
     updatedAt: 0,
+    seen: {}, // see "sync" below
   };
 }
 
@@ -440,22 +441,32 @@ function loadState() {
   try {
     const raw = localStorage.getItem(LS_STATE);
     if (!raw) return defaultState();
-    const doc = JSON.parse(raw);
-    if (!doc || !Array.isArray(doc.shortcuts)) return defaultState();
-    doc.settings = Object.assign(defaultState().settings, doc.settings);
-    if (typeof doc.settings.pageSort !== "object" || doc.settings.pageSort === null) doc.settings.pageSort = {};
-    doc.updatedAt = Number(doc.updatedAt) || 0;
-    return doc;
+    return tidy(JSON.parse(raw)) || defaultState();
   } catch {
     return defaultState();
   }
+}
+
+// A stored or fetched document with every setting filled in, or null.
+function tidy(doc) {
+  if (!doc || !Array.isArray(doc.shortcuts)) return null;
+  doc.settings = Object.assign(defaultState().settings, doc.settings);
+  if (typeof doc.settings.pageSort !== "object" || doc.settings.pageSort === null) doc.settings.pageSort = {};
+  doc.updatedAt = Number(doc.updatedAt) || 0;
+  if (typeof doc.seen !== "object" || doc.seen === null) doc.seen = {};
+  return doc;
+}
+
+// This browser's name in doc.seen: random only, so it says nothing about anyone.
+function newLabel() {
+  return Math.random().toString(36).slice(2, 10);
 }
 
 function loadSyncConfig() {
   try {
     // Older configs also stored an endpoint — only the token matters now.
     const cfg = JSON.parse(localStorage.getItem(LS_SYNC) || "null");
-    return cfg && cfg.token ? { token: cfg.token } : null;
+    return cfg && cfg.token ? { me: newLabel(), ...cfg } : null;
   } catch {
     return null;
   }
@@ -493,20 +504,90 @@ if (currentPage) document.title = "Favorites — " + titleCase(currentPage);
 /* ---------- persistence: every mutation funnels through persist() ---------- */
 
 function persist() {
-  state.updatedAt = Date.now();
+  state.updatedAt = later(state);
+  if (syncConfig) state.seen[syncConfig.me] = state.updatedAt;
   saveLocal();
   render();
   applySettings();
   schedulePush();
 }
 
+// A time for the next write: later than any the document holds, whatever this
+// clock says, because a browser's time in doc.seen must never go down. The
+// fraction keeps a browser and a copy of it from picking the same time.
+const later = (doc) =>
+  Math.max(Date.now(), ...[doc.updatedAt, ...Object.values(doc.seen)].map((at) => at + 1)) + Math.random();
+
+let saveFailed = false; // `state` holds something this browser's storage does not
+
 function saveLocal() {
-  localStorage.setItem(LS_STATE, JSON.stringify(state));
+  saveFailed = !store(LS_STATE, state);
 }
 
-/* ---------- sync (last-write-wins on updatedAt, whole document) ---------- */
+function store(key, value) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+    return true;
+  } catch {
+    toast("This browser couldn't save that. Its storage may be full.");
+    return false;
+  }
+}
+
+/* ---------- sync (one document per user; read before every write) ----------
+   syncConfig.base is the server's document as this device last read or wrote
+   it with this key. null = the key is new here, or the server has no copy;
+   undefined = saved by a version of this page that kept no base.
+   syncConfig.prev is an earlier base, for a write that crossed one of ours.
+
+   KV serves copies a minute old, so a device can write over a document it has
+   never seen. doc.seen tells: it maps each browser (syncConfig.me, random) to
+   the updatedAt of the last write by it that this document includes.
+   syncConfig.sent is this browser's own last write, so a later one under its
+   name came from a copy of it. syncConfig.at is when base last changed. */
+
+const PREV_MS = 120000; // longer than a KV cache serves an old copy
 
 let pushTimer = null;
+let syncing = false;
+let news = ""; // what to say once the write that makes it true is done
+let syncAgain = null; // while syncing: null, or whether the next run follows an edit
+
+const unsent = () =>
+  state.updatedAt > 0 && !(syncConfig.base && syncConfig.base.updatedAt === state.updatedAt);
+
+function saveSyncConfig() {
+  if (syncConfig) store(LS_SYNC, syncConfig);
+  else localStorage.removeItem(LS_SYNC);
+}
+
+function setBase(doc) {
+  const { base, prev, since } = syncConfig;
+  if (base && !(prev && Math.abs(Date.now() - since) < PREV_MS)) {
+    syncConfig.prev = base;
+    syncConfig.since = Date.now();
+  }
+  syncConfig.at = Date.now();
+  syncConfig.base = doc && JSON.parse(JSON.stringify(doc)); // a copy: edits change `state` in place
+  saveSyncConfig();
+}
+
+// Does document `a` include every write that `b` does?
+const covers = (a, b) => Object.entries(b.seen).every(([who, at]) => a.seen[who] >= at);
+
+// Another browser writes under our name: one was copied from the other, or this
+// one came back from a backup. Take a new name for all we hold, since a write of
+// ours may have been replaced under the old one.
+function rename() {
+  const { token, me: old, base, sent } = syncConfig;
+  const me = newLabel();
+  syncConfig = { token, me, base };
+  if (sent) state.seen[old] = sent;
+  else delete state.seen[old];
+  for (const doc of [state, base]) if (doc) doc.seen[me] = doc.updatedAt;
+  saveSyncConfig(); // first: another open tab answers a new state at once
+  saveLocal();
+}
 
 function schedulePush() {
   if (!syncConfig) return;
@@ -514,51 +595,171 @@ function schedulePush() {
   pushTimer = setTimeout(push, 800);
 }
 
-async function push() {
-  if (!syncConfig) return;
+// After an edit.
+function push() {
+  if (syncConfig && unsent()) return sync(true);
+}
+
+// On load, on return to the page, and after a new key.
+function pull() {
+  if (syncConfig) return sync(false);
+}
+
+async function callState(token, init) {
+  const res = await fetch(API_URL, {
+    ...init,
+    // Without a limit, one answer that never comes stops all sync in this tab.
+    signal: AbortSignal.timeout?.(15000),
+    headers: { "Authorization": "Bearer " + token, "Content-Type": "application/json" },
+  });
+  if (!res.ok) throw new Error("HTTP " + res.status);
+  return res.json();
+}
+
+// A server document. An older version of this page passes `seen` on without
+// adding its own write, so that write is noted here, under "-".
+function received(json) {
+  const doc = tidy(json);
+  if (doc && !Object.values(doc.seen).includes(doc.updatedAt)) doc.seen["-"] = doc.updatedAt;
+  return doc;
+}
+
+async function sync(edited) {
+  if (syncing) {
+    syncAgain = syncAgain || edited;
+    return;
+  }
+  syncing = true;
+  let writing = edited;
   try {
-    const res = await fetch(API_URL, {
-      method: "PUT",
-      headers: {
-        "Authorization": "Bearer " + syncConfig.token,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(state),
-    });
-    if (!res.ok) throw new Error("HTTP " + res.status);
+    const token = syncConfig.token;
+    const remote = received(await callState(token));
+    if (!syncConfig || syncConfig.token !== token) { // the key changed meanwhile
+      syncAgain = syncAgain || false;
+      return;
+    }
+    if (document.querySelector(".tile.lifted")) { // never redraw the grid mid-drag
+      setTimeout(pull, 500);
+      return;
+    }
+    if (remote && remote.seen[syncConfig.me] > (syncConfig.sent || 0)) rename();
+    if (remote) takeRemote(remote);
+    else if (syncConfig.base) setBase(null); // the server lost its copy: send this one
+    if (unsent()) {
+      writing = true;
+      if (state.updatedAt < Math.max(...Object.values(state.seen))) state.updatedAt = later(state);
+      state.seen[syncConfig.me] = syncConfig.sent = state.updatedAt;
+      saveLocal();
+      saveSyncConfig();
+      const body = JSON.stringify(state);
+      await callState(token, { method: "PUT", body });
+      if (syncConfig && syncConfig.token === token) {
+        setBase(JSON.parse(body));
+        if (news) toast(news);
+        news = "";
+        if (unsent()) schedulePush(); // edited while the write was under way
+      }
+    }
     setSyncStatus("Synced.");
   } catch (err) {
-    setSyncStatus("Push failed (" + err.message + ").");
-    toast("Push failed");
+    setSyncStatus((writing ? "Push" : "Pull") + " failed (" + err.message + ").");
+    if (writing) toast("Push failed");
+  } finally {
+    syncing = false;
+    const again = syncAgain;
+    syncAgain = null;
+    if (again !== null && syncConfig) sync(again);
   }
 }
 
-async function pull() {
-  if (!syncConfig) return;
-  try {
-    const res = await fetch(API_URL, {
-      headers: { "Authorization": "Bearer " + syncConfig.token },
-    });
-    if (!res.ok) throw new Error("HTTP " + res.status);
-    const remote = await res.json();
-    if (remote && Array.isArray(remote.shortcuts)) {
-      const remoteAt = Number(remote.updatedAt) || 0;
-      if (remoteAt > state.updatedAt) {
-        remote.settings = Object.assign(defaultState().settings, remote.settings);
-        state = remote;
-        saveLocal();
-        render();
-        applySettings();
-        setSyncStatus("Synced.");
-        return;
-      }
-    }
-    // Remote is null or older — if we have anything newer, push it up.
-    if (state.updatedAt > 0) schedulePush();
-    setSyncStatus("Synced.");
-  } catch (err) {
-    setSyncStatus("Pull failed (" + err.message + ").");
+// Bring what the server holds into this device's document.
+function takeRemote(remote) {
+  const base = syncConfig.base;
+  if (base && covers(state, remote)) { // nothing new: an old copy, or what we sent
+    const same = remote.updatedAt === base.updatedAt;
+    const whole = covers(remote, state);
+    if (whole && !same) setBase(remote);
+    // No cache is this old: the server itself went back, so put back what it lacks.
+    if (whole || same || Math.abs(Date.now() - syncConfig.at) < PREV_MS) return;
   }
+  const { from, sure } = startOf(state, remote);
+  const next = merge(from, state, remote);
+  const added = next.shortcuts.length - remote.shortcuts.length;
+  news = !sure && added > 0 && remote.shortcuts.length > 0
+    ? "Added " + added + " shortcut" + (added === 1 ? "" : "s") + " from this device to your synced favorites" : "";
+  state = next;
+  saveLocal();
+  setBase(remote);
+  render();
+  applySettings();
+}
+
+// The document that both sides started from. When none is known for sure, only
+// what this device itself deleted counts as deleted, and all else is kept.
+function startOf(mine, theirs) {
+  const { me, base, prev } = syncConfig || {};
+  // All we have was sent, and the answer was lost: they started from ours.
+  if (me && mine.seen[me] === mine.updatedAt && covers(theirs, mine)) return { from: mine, sure: true };
+  const known = [base, prev].filter((doc) => doc && covers(mine, doc));
+  // A key for another account: "-" alone cannot tell the two documents apart.
+  const from = known.find((doc) => covers(theirs, doc) && (doc === base || Object.keys(doc.seen).some((who) => who !== "-")));
+  if (from) return { from, sure: true };
+  const here = new Set(mine.shortcuts.map((sc) => sc.id));
+  const deleted = known.length ? known[0].shortcuts.filter((sc) => sc.id && !here.has(sc.id)) : [];
+  return { from: { ...defaultState(), shortcuts: deleted }, sure: false };
+}
+
+// `doc` holds writes that `state` does not, though it should.
+function takeIn(doc) {
+  state = merge(startOf(state, doc).from, state, doc);
+  saveLocal();
+  if (syncConfig && unsent()) schedulePush();
+}
+
+// Combine two documents that both started from `base`. For each shortcut and
+// each setting, the side that changed it wins; if both did, the newer document
+// does. An edited shortcut outlives its deletion on the other side.
+function merge(base, mine, theirs) {
+  const differ = (a, b) => JSON.stringify(a) !== JSON.stringify(b);
+  const pick = (was, my, their) => {
+    if (!differ(my, was)) return their;
+    if (!differ(their, was)) return my;
+    return my && their ? (mine.updatedAt > theirs.updatedAt ? my : their) : my || their;
+  };
+  const index = (doc) => {
+    const map = new Map();
+    for (const sc of doc.shortcuts) {
+      let key = sc.id || JSON.stringify(sc);
+      while (map.has(key)) key += "+"; // never let two shortcuts share a key
+      map.set(key, sc);
+    }
+    return map;
+  };
+  const [was, my, their] = [base, mine, theirs].map(index);
+  // The same shortcut added on both sides, under two ids, is one shortcut.
+  const look = (sc) => JSON.stringify([sc.name, sc.url, sc.iconUrl || "", pageOf(sc)]);
+  const theirNew = new Set([...their].filter(([k]) => !was.has(k)).map(([, sc]) => look(sc)));
+  for (const [k, sc] of my) {
+    if (!was.has(k) && !their.has(k) && theirNew.has(look(sc))) my.delete(k);
+  }
+  // Follow the order of the side that rearranged; the other's additions go last.
+  const order = (map) => [...map.keys()].filter((k) => was.has(k) && my.has(k) && their.has(k));
+  const orders = [was, my, their].map(order);
+  const first = pick(...orders) === orders[1] ? my : their;
+  const shortcuts = [...new Set([...first.keys(), ...my.keys(), ...their.keys()])]
+    .map((k) => pick(was.get(k), my.get(k), their.get(k))).filter(Boolean);
+  const settings = {};
+  for (const k of Object.keys({ ...theirs.settings, ...mine.settings })) {
+    settings[k] = pick(base.settings[k], mine.settings[k], theirs.settings[k]);
+  }
+  const seen = { ...theirs.seen };
+  for (const [who, at] of Object.entries(mine.seen)) seen[who] = Math.max(at, seen[who] || 0);
+  const merged = { ...theirs, shortcuts, settings, seen };
+  // Nothing of ours to add: it is the server's document, so there is no write.
+  if (differ([merged.shortcuts, merged.settings], [theirs.shortcuts, theirs.settings])) {
+    merged.updatedAt = later({ updatedAt: Math.max(mine.updatedAt, theirs.updatedAt), seen });
+  }
+  return merged;
 }
 
 let lastSyncStatus = "";
@@ -721,7 +922,8 @@ function commitGridOrder() {
     state.shortcuts.filter((sc) => pageOf(sc) === currentPage).map((sc) => [sc.id, sc])
   );
   const others = state.shortcuts.filter((sc) => pageOf(sc) !== currentPage);
-  state.shortcuts = others.concat(ids.map((id) => onPage.get(id)).filter(Boolean));
+  // Another tab may have added some during the drag; those go last.
+  state.shortcuts = others.concat([...new Set([...ids, ...onPage.keys()])].map((id) => onPage.get(id)).filter(Boolean));
   persist();
 }
 
@@ -917,26 +1119,17 @@ $("editForm").addEventListener("submit", (e) => {
   const iconUrl = iconUrlRaw ? normalizeUrl(iconUrlRaw) : "";
   const page = normalizePage($("editPage").value);
   if (!name || !url) return;
-  if (editingId === null) {
-    const sc = {
-      id: "sc_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
-      name,
-      url,
-    };
-    if (iconUrl) sc.iconUrl = iconUrl;
-    if (page) sc.page = page;
+  let sc = editingId !== null && state.shortcuts.find((s) => s.id === editingId);
+  if (!sc) { // a new one, or one deleted elsewhere while this dialog was open
+    sc = { id: editingId || newShortcutId() };
     state.shortcuts.push(sc);
-  } else {
-    const sc = state.shortcuts.find((s) => s.id === editingId);
-    if (sc) {
-      sc.name = name;
-      sc.url = url;
-      if (iconUrl) sc.iconUrl = iconUrl;
-      else delete sc.iconUrl;
-      if (page) sc.page = page;
-      else delete sc.page;
-    }
   }
+  sc.name = name;
+  sc.url = url;
+  if (iconUrl) sc.iconUrl = iconUrl;
+  else delete sc.iconUrl;
+  if (page) sc.page = page;
+  else delete sc.page;
   $("editDialog").close();
   persist();
 });
@@ -971,6 +1164,8 @@ $("deleteBtn").addEventListener("click", () => {
 
 /* ---------- settings dialog ---------- */
 
+let shownToken = ""; // another tab may enter a key while this dialog is open
+
 $("settingsBtn").addEventListener("click", () => {
   const s = state.settings;
   $("setTheme").value = s.theme === "light" ? "light" : "dark";
@@ -979,7 +1174,7 @@ $("settingsBtn").addEventListener("click", () => {
   $("setBgColor").value = s.bgColor || "";
   $("setSearchUrl").value = s.searchUrl || "";
   $("setDefaultPage").value = deviceDefaultPage;
-  $("setToken").value = syncConfig ? syncConfig.token : "";
+  $("setToken").value = shownToken = syncConfig ? syncConfig.token : "";
   setSyncStatus(lastSyncStatus);
   $("settingsDialog").showModal();
 });
@@ -997,13 +1192,14 @@ $("settingsSave").addEventListener("click", () => {
 
   // The sync token is device-local only — kept out of the synced document.
   const token = $("setToken").value.trim();
-  const hadSync = !!syncConfig;
-  if (token) {
-    syncConfig = { token };
-    localStorage.setItem(LS_SYNC, JSON.stringify(syncConfig));
-  } else {
-    syncConfig = null;
-    localStorage.removeItem(LS_SYNC);
+  const newKey = token !== shownToken && token !== (syncConfig ? syncConfig.token : "");
+  if (newKey) {
+    // base null: read the server's document before this device may write one.
+    // prev: a new key for the same favorites must not bring back deleted ones.
+    const { me = newLabel(), sent, base, prev } = syncConfig || {};
+    syncConfig = token ? { token, me, sent, base: null, prev: base || prev } : null;
+    saveSyncConfig();
+    setSyncStatus("");
   }
 
   // Default page is device-local too — it never touches the synced document.
@@ -1030,14 +1226,13 @@ $("settingsSave").addEventListener("click", () => {
   $("settingsDialog").close();
   if (docChanged) {
     // Only a real document change may bump updatedAt — entering sync
-    // credentials alone must not make this device "newer" than the remote,
-    // or a fresh device would clobber the synced state under LWW.
+    // credentials alone must not make this device "newer" than the remote.
     persist();
   } else {
     saveLocal();
     applySettings();
   }
-  if (!hadSync && syncConfig) pull();
+  if (newKey) pull();
   // currentPage is resolved at load, so a new default needs a reload — but
   // only when the URL isn't already pinning a page via ?p=.
   if (defaultPageChanged && !urlHasPage) location.reload();
@@ -1060,6 +1255,10 @@ $("sortBtn").addEventListener("click", () => {
 const newShortcutId = () =>
   "sc_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 
+// What an import may bring in. A javascript: address would run on this page
+// when its tile is clicked, and could read the license key.
+const WEB_OR_FILE = /^(https?|file):\/\//i;
+
 // Netscape bookmarks HTML → [{name, url, page}] with folders as pages.
 // Pure string tokenizing — nothing from the file ever touches the DOM here.
 function parseBookmarksHtml(text) {
@@ -1076,7 +1275,7 @@ function parseBookmarksHtml(text) {
     if (full.toUpperCase().startsWith("<H3")) {
       stack.push(normalizePage(decode(h3)));
     } else if (href !== undefined) {
-      if (!/^(https?|file):\/\//i.test(href)) continue;
+      if (!WEB_OR_FILE.test(href)) continue;
       const folders = stack.filter((f) => f && !ROOTS.has(f));
       out.push({
         name: decode(aText).trim() || decode(href),
@@ -1111,7 +1310,8 @@ function parseImport(text) {
 }
 
 $("exportBtn").addEventListener("click", () => {
-  const blob = new Blob([JSON.stringify(state, null, 2)], { type: "application/json" });
+  const { shortcuts, settings } = state; // the rest is only for sync
+  const blob = new Blob([JSON.stringify({ shortcuts, settings }, null, 2)], { type: "application/json" });
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
   a.download = "favorites-export-" + new Date().toISOString().slice(0, 10) + ".json";
@@ -1132,10 +1332,13 @@ $("importFile").addEventListener("change", async () => {
     toast("Import failed: " + err.message);
     return;
   }
+  const found = incoming.length;
+  incoming = incoming.filter((b) => WEB_OR_FILE.test(b.url));
+  const skipped = found - incoming.length;
   // Merge, never replace: same URL on the same page = already there.
   const key = (sc) => String(sc.url || "").trim().toLowerCase().replace(/\/+$/, "") + "|" + pageOf(sc);
   const seen = new Set(state.shortcuts.map(key));
-  const before = state.shortcuts.length;
+  const before = [...state.shortcuts];
   for (const b of incoming) {
     if (seen.has(key(b))) continue;
     seen.add(key(b));
@@ -1144,17 +1347,20 @@ $("importFile").addEventListener("change", async () => {
     if (b.page) sc.page = b.page;
     state.shortcuts.push(sc);
   }
-  const added = state.shortcuts.length - before;
-  // Leave headroom under the server's 100 KB PUT cap.
-  if (JSON.stringify(state).length > 95 * 1024) {
-    state = loadState();
+  const added = state.shortcuts.length - before.length;
+  // Leave headroom under the server's 100 KB PUT cap, which counts bytes.
+  if (new TextEncoder().encode(JSON.stringify(state)).length > 95 * 1024) {
+    state.shortcuts = before;
     toast("Import too large — it would exceed the 100 KB sync limit");
     return;
   }
   if (added > 0) persist();
   else render();
+  const notes = [];
+  if (incoming.length > added) notes.push((incoming.length - added) + " already present");
+  if (skipped > 0) notes.push(skipped + " skipped: not a web or file address");
   toast("Imported " + added + " shortcut" + (added === 1 ? "" : "s") +
-    (incoming.length - added > 0 ? " (" + (incoming.length - added) + " already present)" : ""));
+    (notes.length ? " (" + notes.join(", ") + ")" : ""));
   $("settingsDialog").close();
 });
 
@@ -1221,6 +1427,12 @@ function toast(msg) {
 
 /* ---------- boot ---------- */
 
+// The saved favorites are damaged, gone, or older than what this browser synced.
+function mend() {
+  if (syncConfig && syncConfig.base && !covers(state, syncConfig.base)) takeIn(syncConfig.base);
+}
+
+mend();
 render();
 applySettings();
 setSyncStatus("");
@@ -1235,8 +1447,35 @@ if (focusSearchOnLoad && !document.querySelector("dialog[open]") && document.act
   searchBox.focus({ preventScroll: true });
 }
 
+// Another tab of this browser saved something. Its edits are in this storage,
+// so take them before this tab writes the whole document again.
+function readStorage() {
+  const stored = loadState();
+  // An old version of this page, open in another tab, saves over what it never
+  // read. If it was opened before `seen` existed, its document has none.
+  const old = !(localStorage.getItem(LS_STATE) || "").includes('"seen":');
+  if (old || saveFailed || !covers(stored, state)) takeIn(stored);
+  else state = stored;
+  syncConfig = loadSyncConfig();
+  mend();
+  redraw();
+}
+
+function redraw() {
+  if (document.querySelector(".tile.lifted")) { // never redraw the grid mid-drag
+    setTimeout(redraw, 500);
+    return;
+  }
+  render();
+  applySettings();
+}
+
+window.addEventListener("storage", readStorage);
+
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible") pull();
+  if (document.visibilityState !== "visible") return;
+  readStorage(); // a frozen tab gets no storage events
+  pull();
 });
 </script>
 </body>

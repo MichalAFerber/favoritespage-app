@@ -32,6 +32,8 @@ jobs:
           exit $fail
       - name: Analytics privacy
         run: node --test test/analytics.test.mjs
+      - name: Sync keeps every favorite
+        run: node --test test/sync.test.mjs
       - name: Build check (no deploy)
         # The Worker lives under favorites/, not the repo root.
         working-directory: favorites
