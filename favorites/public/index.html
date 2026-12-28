@@ -16,7 +16,7 @@
     // Only the manual version. The outbound-links and file-downloads versions
     // send the full address of every favorite a person opens, and the plain one
     // sends this page's whole address, where ?p= names one of their pages.
-    tag.src = "https://plausible.thompsonblack.us/js/script.manual.js";
+    tag.src = "https://plausible.tgwab.us/js/script.manual.js";
     // The script also sends the whole referrer, and that can be private too.
     Object.defineProperty(document, "referrer", { value: "" });
     tag.onload = () => window.plausible("pageview", { u: location.origin + "/" });
