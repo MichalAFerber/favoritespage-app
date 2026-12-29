@@ -5,5 +5,23 @@
 # DS §11: de-index with X-Robots-Tag, never `Disallow: /` in robots.txt. A path
 # blocked by robots.txt is never crawled, so the crawler never sees the
 # noindex and the URL can still surface as a bare link.
+#
+# CONTENT-SECURITY-POLICY. One line, never wrapped: a wrapped line is dropped.
+#   • script-src and style-src name the inline <script> and <style> blocks of
+#     index.html by hash. AFTER ANY EDIT INSIDE ONE, ITS HASH MUST CHANGE HERE,
+#     or browsers refuse the block and the page is blank. `node test/harness.mjs`
+#     prints the new hash, and CI fails without it.
+#   • No 'self' in script-src: the page loads no script from this origin, and
+#     /icon here answers with files fetched from other sites.
+#   • img-src takes any host, because people choose their own icons and wallpaper.
+#     http: is for a picture on a home network, by IP address: browsers load
+#     those on this page and never upgrade them to https. data: is for a pasted
+#     picture.
+#   • Plausible is the hosted instance's analytics: its script, and its event call.
 /*
   X-Robots-Tag: noindex
+  Content-Security-Policy: default-src 'none'; script-src 'sha256-uPZq1b0/rpLjRtzL2q7u9xQyoq6htOnrIM5WdAMeQpg=' 'sha256-vtBVl0/8jYU+tFg3O137mZ1R58psMTjnOz37Q9TbN6o=' https://plausible.tgwab.us; style-src 'sha256-ZuQQKfaRIAxJdX6ZRUo5psRf3Mf66SJ94ZqPKVa3xHw='; img-src 'self' data: https: http:; connect-src 'self' https://plausible.tgwab.us; manifest-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'
+
+# RFC 9116 §2.3: security.txt MUST be text/plain with charset=utf-8.
+/.well-known/security.txt
+  Content-Type: text/plain; charset=utf-8

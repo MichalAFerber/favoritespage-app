@@ -24,6 +24,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
+          cache: npm
       - name: Shell syntax
         run: |
           fail=0
@@ -31,11 +32,22 @@ jobs:
             bash -n "$f" || { echo "::error file=$f::syntax error"; fail=1; }
           done
           exit $fail
+      # CI tooling only: what ships is favorites/ as it is (package.json).
+      - run: npm ci
+      # Reaches worker.js and the tests, not index.html's inline script
+      # (eslint.config.js says why).
+      - run: npm run lint
       - name: Analytics privacy
         run: node --test test/analytics.test.mjs
       - name: Sync keeps every favorite
         run: node --test test/sync.test.mjs
+      # The page in headless Chromium under its own _headers: see test/harness.mjs.
+      - run: npx playwright install --with-deps chromium
+      - name: Browser harness
+        run: node test/harness.mjs
       - name: Build check (no deploy)
         # The Worker lives under favorites/, not the repo root.
         working-directory: favorites
         run: npx --yes wrangler@4 deploy --dry-run
+      # FULL tree, deliberately not --omit=dev (§15): it is all tooling here.
+      - run: npm audit --audit-level=high

@@ -1079,7 +1079,7 @@ test("a browser's label is random and holds no time", async () => {
 // In some runs the first device's browser is copied, or breaks and comes back from a
 // backup, offline and edited before it can read.
 for (const [twist, runs] of [["", 40], [" with a copied browser", 20], [" with a restored browser", 20]]) for (let seed = 1; seed <= runs; seed++) {
-  test(`random run ${seed}${twist}: no favorite is lost`, async (t) => {
+  test(`random run ${seed}${twist}: no favorite is lost`, async () => {
     let n = seed * 7919;
     const rnd = () => (n = (n * 1103515245 + 12345) % 2147483648) / 2147483648;
     const pick = (list) => list[Math.floor(rnd() * list.length)];

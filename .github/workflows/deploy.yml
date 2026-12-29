@@ -27,8 +27,8 @@ jobs:
         with:
           node-version-file: .nvmrc
 
-      # No install step: there is no package.json here and no build. wrangler
-      # comes from npx, and the static assets in public/ ship as-is.
+      # No install step: there is no build, and package.json holds only CI
+      # tooling. wrangler comes from npx, and public/ ships as-is.
       - name: Build check (no deploy)
         working-directory: favorites
         run: npx --yes wrangler@4 deploy --dry-run
