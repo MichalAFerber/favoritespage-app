@@ -34,7 +34,8 @@ without a token is the free tier and must stay fully functional.
 ```
 favorites/
 ├── public/
-│   └── index.html    # the entire frontend (HTML+CSS+JS, single file)
+│   ├── index.html    # the entire frontend (HTML+CSS+JS, single file)
+│   └── _headers      # noindex, and the Content-Security-Policy
 ├── worker.js         # /api/state handler + auth
 ├── issue-token.sh    # issue / map / revoke per-user sync tokens
 └── wrangler.toml     # bindings, assets dir, custom domain route
@@ -217,6 +218,13 @@ users is fine; watch this before inviting more.
   tile is one person's own favorite, so no address, `?p=` page name, or
   referrer may reach Plausible. Never load an `outbound-links` or
   `file-downloads` version. `test/analytics.test.mjs` checks this in CI.
+- `public/_headers` names the inline `<script>` and `<style>` blocks by hash.
+  After any edit inside one, put its new hash there, or browsers refuse the
+  block and the page is blank; `node test/harness.mjs` prints it. A `style=` or
+  `onclick=` attribute, or a new outside host, is refused too. `_headers` says
+  why each loose part of the policy is there.
+- `package.json` is CI tooling only (ESLint, Playwright): `npm ci`, then
+  `npm run lint` and `npm test`. Nothing in it ships.
 - All state mutations go through `persist()` — never call the cache or sync
   layer directly from a handler.
 - Tile icons come from the Worker's same-origin `/icon?host=` proxy

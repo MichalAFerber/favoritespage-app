@@ -1,6 +1,6 @@
 # Favorites
 
-A fast, self-hosted favorites (speed-dial) page that syncs across devices. One Cloudflare Worker serves a single-file frontend and a tiny authenticated state API backed by Workers KV. No framework, no build step, no database, no accounts.
+A fast, self-hosted favorites (speed-dial) page that syncs across devices. One Cloudflare Worker serves a single-file frontend and a tiny authenticated state API backed by Workers KV. No framework, no build step, no database, no accounts. **Class A** (DS §10): open source under the MIT License.
 
 **Live instance:** https://app.favoritespage.us · **Marketing site and Favorites Pro:** https://favoritespage.us
 
@@ -26,13 +26,14 @@ A fast, self-hosted favorites (speed-dial) page that syncs across devices. One C
 ```
 favorites/
 ├── public/
-│   └── index.html    # the entire frontend: HTML + CSS + JS in one file
+│   ├── index.html    # the entire frontend: HTML + CSS + JS in one file
+│   └── _headers      # Content-Security-Policy: names each inline block by hash
 ├── worker.js         # /api/state handler + auth, /icon proxy
 ├── issue-token.sh    # issue / map / revoke user tokens
 └── wrangler.toml     # bindings, assets dir, custom domain route
 ```
 
-- **Frontend** — one HTML file, inline CSS and JS, no bundler, no npm, no CDN dependencies. Cloudflare serves it as a static asset before the Worker is ever invoked. The one external script is the Plausible analytics tag, and it loads only on `app.favoritespage.us`, so a self-hosted copy sends TGWAB's analytics nothing.
+- **Frontend** — one HTML file, inline CSS and JS, no bundler, no npm, no CDN dependencies. Cloudflare serves it as a static asset before the Worker is ever invoked. The one external script is the Plausible analytics tag, and it loads only on `app.favoritespage.us`, so a self-hosted copy sends TGWAB's analytics nothing. If you edit the inline CSS or JS, put the block's new hash in `_headers`, or browsers will refuse it: `npm ci && npm test` checks it and prints the new one.
 - **API** — the Worker handles two routes:
 
   ```
@@ -73,7 +74,7 @@ Prerequisites: a Cloudflare account, [wrangler](https://developers.cloudflare.co
    cd favoritespage-app/favorites
    ```
 
-2. In `wrangler.toml`, set `account_id` to your own Cloudflare account ID, and point the `[[routes]]` `pattern` at a hostname in a zone on that account, or delete the whole `[[routes]]` block to serve from your workers.dev address. Set `account_id` before the next step: wrangler creates the namespace in the account `wrangler.toml` names.
+2. In `wrangler.toml`, set `account_id` to your own Cloudflare account ID, and point the `[[routes]]` `pattern` at a hostname in a zone on that account, or delete the whole `[[routes]]` block to serve from your workers.dev address. Delete `public/.well-known/security.txt`, or put your own contact in it. Set `account_id` before the next step: wrangler creates the namespace in the account `wrangler.toml` names.
 
 3. Create the KV namespace:
 
@@ -136,6 +137,7 @@ Owner-side user management is `favorites/issue-token.sh`, run from the `favorite
 
 ## Deviations
 
+- §12—the CSP names no bare `https:`, and names `'self'` in every directive in use—`img-src` allows `https:` and `http:`, because people choose their own icons and wallpaper, from any host and from their home network; `script-src` and `style-src` name the inline blocks by hash and leave `'self'` out, because the page loads neither from its own origin—2026-12-29—review 2027-03-29
 - §8—the Plausible tag stays `defer`—`favorites/public/index.html` inserts the tag from an inline script only when `location.hostname` is `app.favoritespage.us`, so it loads async rather than `defer` (a script inserted from code cannot be deferred); a static tag would make every self-hosted copy report its visitors to TGWAB's analytics—2026-09-26—review 2026-12-25
 
 ## Credits

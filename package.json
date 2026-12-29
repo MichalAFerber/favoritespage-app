@@ -1,0 +1,18 @@
+{
+  "name": "favoritespage-app",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Favorites ships favorites/ as it is, with no build and no npm dependencies. This package.json pins only the CI tooling: ESLint and the headless-Chromium harness.",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "lint": "eslint .",
+    "test": "node --test test/analytics.test.mjs test/sync.test.mjs && node test/harness.mjs"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.17.0",
+    "globals": "^17.15.0",
+    "playwright": "^1.66.1"
+  }
+}

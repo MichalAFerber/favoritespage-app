@@ -1,0 +1,8 @@
+# DEV-STANDARDS §11—RFC 9116. The mailto: below is the sole exception to §1's
+# no-mailto rule: RFC 9116 requires a Contact URI. _headers serves this file as
+# text/plain; charset=utf-8. Expires was set when the file was written
+# (2026-12-29), under a year out; renew it before then.
+Contact: mailto:security@techguywithabeard.com
+Expires: 2027-12-01T00:00:00.000Z
+Preferred-Languages: en
+Canonical: https://app.favoritespage.us/.well-known/security.txt

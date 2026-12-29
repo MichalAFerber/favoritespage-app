@@ -10,6 +10,8 @@ on:
       - '.github/workflows/deploy.yml'
   workflow_dispatch:
 
+permissions: {}
+
 concurrency:
   group: deploy-${{ github.ref }}
   cancel-in-progress: false
@@ -17,14 +19,16 @@ concurrency:
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
 
-      # No install step: there is no package.json here and no build. wrangler
-      # comes from npx, and the static assets in public/ ship as-is.
+      # No install step: there is no build, and package.json holds only CI
+      # tooling. wrangler comes from npx, and public/ ships as-is.
       - name: Build check (no deploy)
         working-directory: favorites
         run: npx --yes wrangler@4 deploy --dry-run
