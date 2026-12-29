@@ -1,6 +1,6 @@
 # Favorites
 
-A fast, self-hosted favorites (speed-dial) page that syncs across devices. One Cloudflare Worker serves a single-file frontend and a tiny authenticated state API backed by Workers KV. No framework, no build step, no database, no accounts.
+A fast, self-hosted favorites (speed-dial) page that syncs across devices. One Cloudflare Worker serves a single-file frontend and a tiny authenticated state API backed by Workers KV. No framework, no build step, no database, no accounts. **Class A** (DS §10): open source under the MIT License.
 
 **Live instance:** https://app.favoritespage.us · **Marketing site and Favorites Pro:** https://favoritespage.us
 
